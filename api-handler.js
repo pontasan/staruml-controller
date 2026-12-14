@@ -804,8 +804,6 @@ const DATA_MODEL_ALLOWED_FIELDS = ['name']
 const DATA_MODEL_UPDATE_FIELDS = ['name']
 const DIAGRAM_ALLOWED_FIELDS = ['parentId', 'name']
 const DIAGRAM_UPDATE_FIELDS = ['name']
-const PROJECT_SAVE_ALLOWED_FIELDS = ['path']
-const PROJECT_OPEN_ALLOWED_FIELDS = ['path']
 
 // --- Generic / Cross-diagram Constants ---
 const NOTE_ALLOWED_FIELDS = ['text', 'x1', 'y1', 'x2', 'y2']
@@ -2271,150 +2269,6 @@ function deleteRelationship(id, reqInfo) {
         message: 'Deleted relationship "' + name + '"',
         request: reqInfo,
         data: { deleted: id, name: name }
-    }
-}
-
-// --- Project ---
-
-function saveProject(body, reqInfo) {
-    const err = validate([
-        checkUnknownFields(body, PROJECT_SAVE_ALLOWED_FIELDS),
-        checkFieldType(body, 'path', 'string')
-    ])
-    if (err) {
-        return validationError(err, reqInfo, body)
-    }
-
-    if (!body.path) {
-        return validationError('Field "path" is required', reqInfo, body)
-    }
-
-    const nameErr = checkNonEmptyString(body, 'path')
-    if (nameErr) {
-        return validationError(nameErr, reqInfo, body)
-    }
-
-    // Validate absolute path (Unix: starts with /, Windows: starts with drive letter)
-    if (body.path.charAt(0) !== '/' && !/^[a-zA-Z]:[/\\]/.test(body.path)) {
-        return validationError('Field "path" must be an absolute path (e.g. "/Users/.../project.mdj")', reqInfo, body)
-    }
-
-    // Validate .mdj extension
-    if (!/\.mdj$/i.test(body.path)) {
-        return validationError('Field "path" must have .mdj extension (e.g. "/Users/.../project.mdj")', reqInfo, body)
-    }
-
-    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
-
-    try {
-        const result = app.project.save(body.path)
-
-        // Handle async (Promise) return
-        if (result && typeof result.then === 'function') {
-            return result.then(function () {
-                return {
-                    success: true,
-                    message: 'Project saved to "' + body.path + '"',
-                    request: reqInfoWithBody,
-                    data: { path: body.path }
-                }
-            }).catch(function (e) {
-                return {
-                    success: false,
-                    error: 'Failed to save project: ' + (e.message || String(e)),
-                    request: reqInfoWithBody
-                }
-            })
-        }
-
-        // Synchronous return
-        return {
-            success: true,
-            message: 'Project saved to "' + body.path + '"',
-            request: reqInfoWithBody,
-            data: { path: body.path }
-        }
-    } catch (e) {
-        return {
-            success: false,
-            error: 'Failed to save project: ' + (e.message || String(e)),
-            request: reqInfoWithBody
-        }
-    }
-}
-
-function openProject(body, reqInfo) {
-    const err = validate([
-        checkUnknownFields(body, PROJECT_OPEN_ALLOWED_FIELDS),
-        checkFieldType(body, 'path', 'string')
-    ])
-    if (err) {
-        return validationError(err, reqInfo, body)
-    }
-
-    if (!body.path) {
-        return validationError('Field "path" is required', reqInfo, body)
-    }
-
-    const nameErr = checkNonEmptyString(body, 'path')
-    if (nameErr) {
-        return validationError(nameErr, reqInfo, body)
-    }
-
-    // Validate absolute path (Unix: starts with /, Windows: starts with drive letter)
-    if (body.path.charAt(0) !== '/' && !/^[a-zA-Z]:[/\\]/.test(body.path)) {
-        return validationError('Field "path" must be an absolute path (e.g. "/Users/.../project.mdj")', reqInfo, body)
-    }
-
-    // Validate .mdj extension
-    if (!/\.mdj$/i.test(body.path)) {
-        return validationError('Field "path" must have .mdj extension (e.g. "/Users/.../project.mdj")', reqInfo, body)
-    }
-
-    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
-
-    try {
-        const result = app.project.load(body.path)
-
-        // Handle async (Promise) return
-        if (result && typeof result.then === 'function') {
-            return result.then(function () {
-                const project = app.project.getProject()
-                return {
-                    success: true,
-                    message: 'Project opened from "' + body.path + '"',
-                    request: reqInfoWithBody,
-                    data: {
-                        path: body.path,
-                        projectName: project ? project.name : ''
-                    }
-                }
-            }).catch(function (e) {
-                return {
-                    success: false,
-                    error: 'Failed to open project: ' + (e.message || String(e)),
-                    request: reqInfoWithBody
-                }
-            })
-        }
-
-        // Synchronous return
-        const project = app.project.getProject()
-        return {
-            success: true,
-            message: 'Project opened from "' + body.path + '"',
-            request: reqInfoWithBody,
-            data: {
-                path: body.path,
-                projectName: project ? project.name : ''
-            }
-        }
-    } catch (e) {
-        return {
-            success: false,
-            error: 'Failed to open project: ' + (e.message || String(e)),
-            request: reqInfoWithBody
-        }
     }
 }
 
@@ -4263,28 +4117,6 @@ function getAllDiagrams(query, reqInfo) {
 
 // --- Diagram Image Export ---
 
-/**
- * Export one diagram into absPath. PDF is written through a stream by StarUML,
- * so the returned promise resolves when the file is complete.
- */
-function writeDiagramImage(diagram, format, absPath) {
-    const nodePath = require('path')
-    const diagramExport = require(nodePath.join(app.getAppPath(), 'src', 'engine', 'diagram-export'))
-
-    if (format === 'pdf') {
-        diagramExport.exportToPDF([diagram], absPath, { showName: true })
-        return fileTransfer.waitForPdf(absPath)
-    }
-    if (format === 'svg') {
-        diagramExport.exportToSVG(diagram, absPath)
-    } else if (format === 'jpeg') {
-        diagramExport.exportToJPEG(diagram, absPath)
-    } else {
-        diagramExport.exportToPNG(diagram, absPath)
-    }
-    return Promise.resolve()
-}
-
 function diagramFileName(diagram, format) {
     return (diagram.name || diagram._id).replace(/[/\\:*?"<>|]/g, '_') + '.' + format
 }
@@ -4309,27 +4141,13 @@ function exportDiagramImage(id, body, reqInfo) {
     }
 
     const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
-    const nodePath = require('path')
-    const fileName = diagramFileName(diagram, format)
-    const tempDir = fileTransfer.makeTempDir()
-
-    return writeDiagramImage(diagram, format, nodePath.join(tempDir, fileName)).then(function () {
-        return {
-            success: true,
-            message: 'Exported diagram "' + (diagram.name || id) + '" as ' + format,
-            request: reqInfoWithBody,
-            data: { format: format, file: fileTransfer.readFileEntry(nodePath.join(tempDir, fileName), fileName) }
-        }
-    }).catch(function (e) {
-        return {
-            success: false,
-            error: 'Failed to export diagram: ' + (e.message || String(e)),
-            request: reqInfoWithBody
-        }
-    }).then(function (result) {
-        fileTransfer.removeTempDir(tempDir)
-        return result
-    })
+    // The bridge retrieves PNG bytes from the native API using the resolved ID.
+    return {
+        success: true,
+        message: 'Exported diagram "' + (diagram.name || id) + '" as ' + format,
+        request: reqInfoWithBody,
+        data: { format, file: { diagramId: diagram._id, path: diagramFileName(diagram, format) } }
+    }
 }
 
 // --- Notes ---
@@ -4633,6 +4451,31 @@ function deleteFreeLine(id, reqInfo) {
 
 // --- Shapes (view-only elements) ---
 
+// Geometric shapes have no text field in v8. Keep the label as a child view
+// so it is saved, copied and removed together with its shape.
+function shapeLabel(view) {
+    if (view.text !== undefined) return view
+    return (view.subViews || []).find(v => v instanceof type.UMLTextView)
+}
+
+function setShapeText(view, text) {
+    const label = shapeLabel(view)
+    if (label) {
+        app.engine.setProperty(label, 'text', text)
+        return
+    }
+    const child = new type.UMLTextView()
+    child._parent = view
+    child.text = text
+    for (const field of ['left', 'top', 'width', 'height']) child[field] = view[field]
+    const op = app.repository.getOperationBuilder()
+    op.begin('Add shape label')
+    op.insert(child)
+    op.fieldInsert(view, 'subViews', child)
+    op.end()
+    app.repository.doOperation(op.getOperation())
+}
+
 function serializeShapeView(view) {
     if (!view) {
         return null
@@ -4646,9 +4489,8 @@ function serializeShapeView(view) {
         width: view.width !== undefined ? view.width : 0,
         height: view.height !== undefined ? view.height : 0
     }
-    if (view.text !== undefined) {
-        result.text = view.text
-    }
+    const label = shapeLabel(view)
+    if (label) result.text = label.text
     if (view.model && view.model.url !== undefined) {
         result.url = view.model.url
     }
@@ -4714,7 +4556,7 @@ function createShape(diagramId, body, reqInfo) {
         })
 
         if (body.text !== undefined) {
-            app.engine.setProperty(view, 'text', body.text)
+            setShapeText(view, body.text)
         }
         if (body.url !== undefined && view.model) {
             app.engine.setProperty(view.model, 'url', body.url)
@@ -4776,7 +4618,7 @@ function updateShape(id, body, reqInfo) {
 
     const updated = []
     if (body.text !== undefined) {
-        app.engine.setProperty(view, 'text', body.text)
+        setShapeText(view, body.text)
         updated.push('text')
     }
     if (body.url !== undefined && view.model) {
@@ -5073,7 +4915,7 @@ function generatePostgresqlDDL(body, reqInfo) {
 
     // The file name selects the output mode (*_create.sql / *_drop.sql). No file is written here.
     const fileName = body.fileName || 'schema.sql'
-    if (fileName !== require('path').basename(fileName)) {
+    if (!fileTransfer.isFileName(fileName)) {
         return validationError('Field "fileName" must be a plain file name without directories', reqInfo, body)
     }
 
@@ -5641,9 +5483,18 @@ function createChildElement(parentId, body, reqInfo) {
     }
 
     try {
-        const model = app.factory.createModel(options)
+        let model
+        if (body.type === 'UMLInputPin' || body.type === 'UMLOutputPin') {
+            if (!(parent instanceof type.UMLAction) || field !== CHILD_TYPE_DEFAULT_FIELDS[body.type]) {
+                return validationError('A pin requires the corresponding input or output field on a UMLAction', reqInfo, body)
+            }
+            model = app.engine.addModel(parent, field, new type[body.type]())
+        } else {
+            model = app.factory.createModel(options)
+        }
+        if (!model) return validationError('Could not create ' + body.type, reqInfo, body)
 
-        if (body.name && model) {
+        if (body.name) {
             app.engine.setProperty(model, 'name', body.name)
         }
 
@@ -5919,9 +5770,10 @@ function importProject(body, reqInfo) {
         }
     }
 
-    const tempDir = fileTransfer.makeTempDir()
     try {
-        app.project.importFromFile(parent, fileTransfer.writeFileEntry(tempDir, body.file))
+        // Base64 input is decoded by the bridge before crossing into QuickJS.
+        if (body.file.encoding !== 'utf8') throw new Error('Expected UTF-8 model data')
+        app.project.importFromJson(parent, body.file.content)
         return {
             success: true,
             message: 'Imported "' + body.file.path + '"',
@@ -5934,8 +5786,6 @@ function importProject(body, reqInfo) {
             error: 'Failed to import: ' + (e.message || String(e)),
             request: reqInfoWithBody
         }
-    } finally {
-        fileTransfer.removeTempDir(tempDir)
     }
 }
 
@@ -5967,8 +5817,6 @@ function exportAllDiagrams(body, reqInfo) {
     }
 
     const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
-    const nodePath = require('path')
-    const tempDir = fileTransfer.makeTempDir()
 
     // Diagrams may share a name; keep every file by numbering duplicates.
     const usedNames = {}
@@ -5981,43 +5829,25 @@ function exportAllDiagrams(body, reqInfo) {
         return base.substring(0, base.length - format.length - 1) + '_' + usedNames[base] + '.' + format
     })
 
-    let chain = Promise.resolve()
-    diagrams.forEach(function (diagram, i) {
-        chain = chain.then(function () {
-            return writeDiagramImage(diagram, format, nodePath.join(tempDir, fileNames[i]))
-        })
+    const files = diagrams.map(function (diagram, i) {
+        return { name: diagram.name, diagramId: diagram._id, path: fileNames[i] }
     })
-
-    return chain.then(function () {
-        const files = diagrams.map(function (diagram, i) {
-            return Object.assign({ name: diagram.name }, fileTransfer.readFileEntry(nodePath.join(tempDir, fileNames[i]), fileNames[i]))
-        })
-        return {
-            success: true,
-            message: 'Exported ' + files.length + ' diagram(s) as ' + format,
-            request: reqInfoWithBody,
-            data: { count: files.length, format: format, files: files }
-        }
-    }).catch(function (e) {
-        return {
-            success: false,
-            error: 'Failed to export diagrams: ' + (e.message || String(e)),
-            request: reqInfoWithBody
-        }
-    }).then(function (result) {
-        fileTransfer.removeTempDir(tempDir)
-        return result
-    })
+    return {
+        success: true,
+        message: 'Exported ' + files.length + ' diagram(s) as ' + format,
+        request: reqInfoWithBody,
+        data: { count: files.length, format, files }
+    }
 }
 
 // --- 3C. Project Operations ---
 
 function newProject(reqInfo) {
     try {
-        app.commands.execute('project:new')
+        app.commands.execute('application:new')
         return {
             success: true,
-            message: 'Created new project',
+            message: 'Requested a new project',
             request: reqInfo
         }
     } catch (e) {
@@ -6034,7 +5864,7 @@ function closeProject(reqInfo) {
         app.commands.execute('project:close')
         return {
             success: true,
-            message: 'Closed project',
+            message: 'Requested project close',
             request: reqInfo
         }
     } catch (e) {
@@ -6066,16 +5896,14 @@ function exportFragment(body, reqInfo) {
         return validationError('Element not found: ' + body.elementId, reqInfo, body)
     }
 
-    const nodePath = require('path')
     const fileName = (element.name || element._id).replace(/[/\\:*?"<>|]/g, '_') + '.mfj'
-    const tempDir = fileTransfer.makeTempDir()
     try {
-        app.project.exportToFile(element, nodePath.join(tempDir, fileName))
+        const content = app.repository.writeObject(element)
         return {
             success: true,
             message: 'Exported element "' + (element.name || body.elementId) + '"',
             request: Object.assign({}, reqInfo, { body: body }),
-            data: { elementId: body.elementId, file: fileTransfer.readFileEntry(nodePath.join(tempDir, fileName), fileName) }
+            data: { elementId: body.elementId, file: fileTransfer.textEntry(fileName, content) }
         }
     } catch (e) {
         return {
@@ -6083,8 +5911,6 @@ function exportFragment(body, reqInfo) {
             error: 'Failed to export fragment: ' + (e.message || String(e)),
             request: Object.assign({}, reqInfo, { body: body })
         }
-    } finally {
-        fileTransfer.removeTempDir(tempDir)
     }
 }
 
@@ -6392,22 +6218,32 @@ function openDiagram(id, reqInfo) {
 
 function validateModel(reqInfo) {
     try {
-        const results = app.commands.execute('model:validate')
+        // v8 does not expose native validation results to scripts. Check the
+        // serialized model for broken references and duplicate IDs instead.
         const data = []
-        if (Array.isArray(results)) {
-            results.forEach(function (r) {
-                data.push({
-                    elementId: r.element ? r.element._id : null,
-                    elementName: r.element ? r.element.name || '' : '',
-                    message: r.message || '',
-                    severity: r.severity || 'error'
-                })
-            })
+        const ids = new Set()
+        const references = []
+        function report(element, message) {
+            data.push({ elementId: element._id, elementName: element.name || '', message, severity: 'error' })
         }
-
+        function visit(value, owner) {
+            if (!value || typeof value !== 'object') return
+            if (value._id) {
+                owner = value
+                if (ids.has(value._id)) report(owner, 'Duplicate ID: ' + value._id)
+                ids.add(value._id)
+            }
+            if (value.$ref) references.push({ owner, id: value.$ref })
+            for (const child of Object.values(value)) visit(child, owner)
+        }
+        const project = JSON.parse(app.repository.writeObject(app.project.getProject()))
+        visit(project, project)
+        for (const ref of references) {
+            if (!ids.has(ref.id)) report(ref.owner, 'Unresolved reference: ' + ref.id)
+        }
         return {
             success: true,
-            message: 'Validation completed with ' + data.length + ' result(s)',
+            message: 'Checked IDs and references with ' + data.length + ' result(s)',
             request: reqInfo,
             data: data
         }
@@ -6547,30 +6383,15 @@ function importMermaid(body, reqInfo) {
         return validationError('Field "code" is required (Mermaid syntax text)', reqInfo, body)
     }
 
-    let base = null
     if (body.parentId) {
-        base = app.repository.get(body.parentId)
-        if (!base) {
-            return validationError('Parent element not found: ' + body.parentId, reqInfo, body)
-        }
-    } else {
-        base = app.project.getProject()
+        return validationError('The StarUML 8 Mermaid API does not accept parentId', reqInfo, body)
     }
-
-    try {
-        app.commands.execute('mermaid:generate-diagram', body.code, base)
-        return {
-            success: true,
-            message: 'Mermaid diagram generated successfully',
-            request: Object.assign({}, reqInfo, { body: { code: body.code.substring(0, 100) + '...' } }),
-            data: { supportedTypes: VALID_MERMAID_TYPES }
-        }
-    } catch (e) {
-        return {
-            success: false,
-            error: 'Failed to generate Mermaid diagram: ' + (e.message || String(e)),
-            request: Object.assign({}, reqInfo, { body: { code: body.code.substring(0, 100) + '...' } })
-        }
+    // The bridge runs the native generate_diagram API after validation.
+    return {
+        success: true,
+        message: 'Mermaid diagram generated successfully',
+        request: Object.assign({}, reqInfo, { body: { code: body.code.substring(0, 100) + '...' } }),
+        data: { supportedTypes: VALID_MERMAID_TYPES }
     }
 }
 
@@ -6596,23 +6417,33 @@ function generateDiagram(body, reqInfo) {
         return validationError('Invalid generator type "' + body.type + '". Allowed: ' + VALID_GENERATOR_TYPES.join(', '), reqInfo, body)
     }
 
-    let base = null
-    if (body.parentId) {
-        base = app.repository.get(body.parentId)
-        if (!base) {
-            return validationError('Parent element not found: ' + body.parentId, reqInfo, body)
-        }
-    } else {
-        base = app.project.getProject()
+    const models = app.selections.getSelectedModels()
+    const views = app.selections.getSelectedViews()
+    let base = body.parentId !== undefined ? findById(body.parentId) : models[0]
+    if (body.parentId === undefined && !(base instanceof type.UMLPackage)) {
+        base = app.diagrams.getCurrentDiagram()
+        while (base && !(base instanceof type.UMLPackage)) base = base._parent
+    }
+    if (!(base instanceof type.UMLPackage)) {
+        return validationError('Specify a UML package or model as parentId, or select one in StarUML.', reqInfo, body)
     }
 
     try {
-        app.commands.execute('diagram-generator:' + body.type, base, true)
+        // StarUML 8 generators use the selection and ignore command arguments.
+        const before = new Set(base.ownedElements.map(element => element._id))
+        app.selections.selectModel(base)
+        if (app.selections.getSelected()?._id !== base._id) {
+            throw new Error('Could not select the requested package')
+        }
+        app.commands.execute('diagram-generator:' + body.type)
+        const diagram = base.ownedElements.find(element =>
+            element instanceof type.Diagram && !before.has(element._id))
+        if (!diagram) throw new Error('No new diagram was created in the requested package')
         return {
             success: true,
             message: 'Generated "' + body.type + '" diagram',
             request: Object.assign({}, reqInfo, { body: body }),
-            data: { type: body.type }
+            data: { type: body.type, ...serializeGenericDiagramDetail(diagram) }
         }
     } catch (e) {
         return {
@@ -6620,6 +6451,8 @@ function generateDiagram(body, reqInfo) {
             error: 'Failed to generate diagram: ' + (e.message || String(e)),
             request: Object.assign({}, reqInfo, { body: body })
         }
+    } finally {
+        app.selections.select(models, views)
     }
 }
 
@@ -6743,7 +6576,10 @@ function createLinkObject(diagramId, body, reqInfo) {
     const y2 = body.y2 !== undefined ? body.y2 : 250
 
     try {
-        const view = app.factory.createModelAndView({
+        // With two objects, v8 creates an object, link and connector but returns
+        // null. Resolve the new connector without creating a second link.
+        const before = new Set(diagram.ownedViews.map(v => v._id))
+        let view = app.factory.createModelAndView({
             id: 'UMLLinkObject',
             parent: diagram._parent,
             diagram: diagram,
@@ -6757,6 +6593,9 @@ function createLinkObject(diagramId, body, reqInfo) {
             y2: y2
         })
 
+        if (!view) {
+            view = diagram.ownedViews.find(v => !before.has(v._id) && v instanceof type.UMLLinkObjectLinkView)
+        }
         if (!view) {
             return { success: false, error: 'Failed to create UMLLinkObject. Factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
         }
@@ -6786,70 +6625,6 @@ function createLinkObject(diagramId, body, reqInfo) {
             request: Object.assign({}, reqInfo, { body: body })
         }
     }
-}
-
-// --- #10. HTML / Markdown Export ---
-
-const DOC_EXPORT_ALLOWED_FIELDS = ['format']
-const VALID_DOC_EXPORT_FORMATS = ['html', 'markdown']
-
-const DOC_EXPORT_COMMANDS = { html: 'html-export:export', markdown: 'markdown:export' }
-
-function exportDocument(body, reqInfo) {
-    const err = validate([
-        checkUnknownFields(body, DOC_EXPORT_ALLOWED_FIELDS),
-        checkFieldType(body, 'format', 'string')
-    ])
-    if (err) {
-        return validationError(err, reqInfo, body)
-    }
-
-    if (!body.format) {
-        return validationError('Field "format" is required. Allowed: ' + VALID_DOC_EXPORT_FORMATS.join(', '), reqInfo, body)
-    }
-    if (VALID_DOC_EXPORT_FORMATS.indexOf(body.format) === -1) {
-        return validationError('Invalid format "' + body.format + '". Allowed: ' + VALID_DOC_EXPORT_FORMATS.join(', '), reqInfo, body)
-    }
-
-    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
-
-    // The export is done by a StarUML command. Not every StarUML version provides every exporter.
-    const command = DOC_EXPORT_COMMANDS[body.format]
-    if (!app.commands.commands[command]) {
-        return {
-            success: false,
-            error: 'This StarUML does not provide the "' + body.format + '" document export (command "' + command + '" is not registered)',
-            request: reqInfoWithBody
-        }
-    }
-
-    const nodePath = require('path')
-    const tempDir = fileTransfer.makeTempDir()
-    const outDir = nodePath.join(tempDir, 'out')
-
-    return Promise.resolve().then(function () {
-        return app.commands.execute(command, outDir)
-    }).then(function () {
-        const files = require('fs').existsSync(outDir) ? fileTransfer.readDirEntries(outDir) : []
-        if (files.length === 0) {
-            return { success: false, error: 'The "' + body.format + '" export produced no files', request: reqInfoWithBody }
-        }
-        return {
-            success: true,
-            message: 'Exported project as ' + body.format + ' (' + files.length + ' file(s))',
-            request: reqInfoWithBody,
-            data: { format: body.format, count: files.length, files: files }
-        }
-    }).catch(function (e) {
-        return {
-            success: false,
-            error: 'Failed to export: ' + (e.message || String(e)),
-            request: reqInfoWithBody
-        }
-    }).then(function (result) {
-        fileTransfer.removeTempDir(tempDir)
-        return result
-    })
 }
 
 // ============================================================
@@ -7311,14 +7086,15 @@ function route(method, url, body) {
         }
     }
 
-    // POST /api/project/save
-    if (method === 'POST' && path === '/api/project/save') {
-        return saveProject(body, reqInfo)
-    }
-
-    // POST /api/project/open
-    if (method === 'POST' && path === '/api/project/open') {
-        return openProject(body, reqInfo)
+    if (method === 'POST' && path === '/api/project/export-doc') {
+        const error = checkUnknownFields(body, ['format'])
+        if (error || body.format !== 'html') {
+            return validationError(error || 'StarUML 8 CLI supports HTML documentation only', reqInfo, body)
+        }
+        return {
+            success: true, message: 'Exported project as html',
+            request: Object.assign({}, reqInfo, { body }), data: { format: 'html' }
+        }
     }
 
     // POST /api/project/import
@@ -7385,11 +7161,6 @@ function route(method, url, body) {
     match = path.match(/^\/api\/elements\/([^/]+)\/reorder$/)
     if (match && method === 'PUT') {
         return reorderElement(decodePathParam(match[1]), body, reqInfo)
-    }
-
-    // POST /api/project/export-doc
-    if (method === 'POST' && path === '/api/project/export-doc') {
-        return exportDocument(body, reqInfo)
     }
 
     // ============ Generic / Cross-diagram Routes ============
@@ -7633,7 +7404,9 @@ function route(method, url, body) {
             request: reqInfo,
             data: {
                 status: 'running',
-                version: '1.0.0',
+                version: require('./package.json').version,
+                starumlVersion: app.version,
+                allowedExportFormats: VALID_EXPORT_FORMATS,
                 allowedColumnTypes: ALLOWED_COLUMN_TYPES,
                 allowedTagKinds: TAG_KIND_LABELS,
                 allowedMessageSorts: VALID_MESSAGE_SORTS,
@@ -7738,6 +7511,7 @@ function route(method, url, body) {
                     'POST /api/project/close',
                     'POST /api/project/export',
                     'POST /api/project/export-all',
+                    'POST /api/project/export-doc',
                     'POST /api/validate',
                     'POST /api/undo',
                     'POST /api/redo',
@@ -7746,7 +7520,6 @@ function route(method, url, body) {
                     'POST /api/mermaid/import',
                     'POST /api/diagrams/generate',
                     'PUT  /api/elements/:id/reorder',
-                    'POST /api/project/export-doc',
                     'GET  /api/seq/interactions',
                     'POST /api/seq/interactions',
                     'GET  /api/seq/interactions/:id',

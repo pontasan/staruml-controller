@@ -1,294 +1,10860 @@
-/**
- * StarUML Controller - Main Entry Point
- *
- * Provides an HTTP server within StarUML to allow remote control
- * of diagrams via REST API. Every request must carry the password
- * chosen at server start (Authorization: Bearer <password>).
- */
-
-const http = require('http')
-const crypto = require('crypto')
-const { clipboard } = require('electron')
-const apiHandler = require('./api-handler')
-
-const DEFAULT_PORT = 12345
-const PASSWORD_PREFERENCE_KEY = 'staruml-controller.password'
-let server = null
-let currentPort = null
-let currentPassword = null
-
-/**
- * The saved password, or a new random UUID if none is saved yet
- */
-function getSavedOrNewPassword() {
-  return app.preferences.get(PASSWORD_PREFERENCE_KEY) || crypto.randomUUID()
-}
-
-/**
- * Compare in constant time so that response timing does not leak the password
- */
-function isAuthorized(req) {
-  if (!currentPassword) {
-    return false
-  }
-  const header = req.headers['authorization']
-  if (typeof header !== 'string') {
-    return false
-  }
-  const expected = crypto.createHash('sha256').update('Bearer ' + currentPassword).digest()
-  const actual = crypto.createHash('sha256').update(header).digest()
-  return crypto.timingSafeEqual(expected, actual)
-}
-
-/**
- * Send JSON response with appropriate status code
- */
-function sendResponse(res, result) {
-  let statusCode = 200
-  if (result.success) {
-    statusCode = 200
-  } else if (result.error && /^([\w ]+)?not found: /i.test(result.error)) {
-    statusCode = 404
-  } else if (result.error) {
-    statusCode = 400
-  }
-  res.writeHead(statusCode)
-  res.end(JSON.stringify(result, null, 2))
-}
-
-/**
- * Start the HTTP server
- */
-function startServer(port, password) {
-  if (server) {
-    app.toast.warning('Server is already running on port ' + currentPort)
-    return
-  }
-
-  currentPassword = password
-
-  server = http.createServer(function (req, res) {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8')
-
-    // Reject before reading the body. No CORS headers are sent, so browsers
-    // cannot call this API from web pages.
-    if (!isAuthorized(req)) {
-      res.setHeader('WWW-Authenticate', 'Bearer')
-      res.writeHead(401)
-      res.end(JSON.stringify({ success: false, error: 'Unauthorized: send the server password as "Authorization: Bearer <password>"' }, null, 2))
-      req.resume()
-      return
-    }
-
-    // Collect request body (limit to 10MB)
-    const MAX_BODY_SIZE = 10 * 1024 * 1024
-    const bodyChunks = []
-    let bodySize = 0
-    let bodyTooLarge = false
-    req.on('data', function (chunk) {
-      bodySize += chunk.length
-      if (bodySize > MAX_BODY_SIZE) {
-        bodyTooLarge = true
-        req.destroy()
-        return
-      }
-      bodyChunks.push(chunk)
-    })
-    req.on('end', function () {
-      if (bodyTooLarge) {
-        res.writeHead(413)
-        res.end(JSON.stringify({ success: false, error: 'Request body too large (max 10MB)' }))
-        return
-      }
-
-      let body = {}
-      if (bodyChunks.length > 0) {
-        try {
-          body = JSON.parse(Buffer.concat(bodyChunks).toString())
-        } catch (e) {
-          res.writeHead(400)
-          res.end(JSON.stringify({ success: false, error: 'Invalid JSON in request body' }))
-          return
-        }
-        // Unescape common escape sequences in multi-line text fields.
-        // MCP tool parameters pass \n as literal backslash+n (not a newline character),
-        // so we convert them here at the API entry point.
-        if (typeof body.text === 'string') {
-          body.text = body.text.replace(/\\n/g, '\n').replace(/\\t/g, '\t')
-        }
-        if (typeof body.documentation === 'string') {
-          body.documentation = body.documentation.replace(/\\n/g, '\n').replace(/\\t/g, '\t')
-        }
-      }
-
-      try {
-        const result = apiHandler.route(req.method, req.url, body)
-
-        if (result && typeof result.then === 'function') {
-          result.then(function (asyncResult) {
-            sendResponse(res, asyncResult)
-          }).catch(function (e) {
-            console.error('[StarUML Controller] Error:', e)
-            res.writeHead(500)
-            res.end(JSON.stringify({ success: false, error: e.message || 'Internal server error' }))
-          })
-        } else {
-          sendResponse(res, result)
-        }
-      } catch (e) {
-        console.error('[StarUML Controller] Error:', e)
-        res.writeHead(500)
-        res.end(JSON.stringify({ success: false, error: e.message || 'Internal server error' }))
-      }
-    })
-  })
-
-  server.on('error', function (err) {
-    console.error('[StarUML Controller] Server error:', err)
-    if (err.code === 'EADDRINUSE') {
-      app.dialogs.showErrorDialog('Port ' + port + ' is already in use. Please choose another port.')
-    } else {
-      app.dialogs.showErrorDialog('Server error: ' + err.message)
-    }
-    server = null
-    currentPort = null
-    currentPassword = null
-  })
-
-  server.listen(port, function () {
-    currentPort = port
-    clipboard.writeText(password)
-    console.log('[StarUML Controller] Server started on port ' + port)
-    app.toast.info('StarUML Controller server started on port ' + port + '. Password copied to clipboard.')
-  })
-}
-
-/**
- * Stop the HTTP server
- */
-function stopServer() {
-  if (!server) {
-    app.toast.warning('Server is not running')
-    return
-  }
-
-  server.close(function () {
-    console.log('[StarUML Controller] Server stopped')
-    app.toast.info('StarUML Controller server stopped')
-    server = null
-    currentPort = null
-    currentPassword = null
-  })
-}
-
-/**
- * Dialog that asks for the port and the password at once.
- * The OK button is not a ".dialog-button", so the dialog stays open while the input is invalid.
- */
-const START_DIALOG_TEMPLATE = [
-  '<div class="staruml-controller-start-dialog dialog modal" data-title="Start StarUML Controller Server">',
-  '  <div class="dialog-body" style="width: 30em">',
-  '    <div class="dialog-message">Port</div>',
-  '    <input type="text" class="k-input k-textbox port" style="width: 100%; margin-bottom: 1em">',
-  '    <div class="dialog-message">Password</div>',
-  '    <input type="text" class="k-input k-textbox password" style="width: 100%" spellcheck="false">',
-  '    <div style="margin-top: 0.5em">',
-  '      <button class="k-button regenerate">Regenerate</button>',
-  '      <button class="k-button copy">Copy</button>',
-  '      <span class="copied" style="margin-left: 0.5em; display: none">Copied</span>',
-  '    </div>',
-  '    <div class="dialog-message" style="margin-top: 1em">Clients must send the password with every request. It is copied to the clipboard when the server starts.</div>',
-  '    <div class="error" style="margin-top: 0.5em; color: #e0504a; display: none"></div>',
-  '  </div>',
-  '  <div class="dialog-footer">',
-  '    <button class="k-button primary start">Start Server</button>',
-  '    <button class="k-button dialog-button" data-button-id="cancel">Cancel</button>',
-  '  </div>',
-  '</div>'
-].join('\n')
-
-/**
- * Validate the dialog input. Returns { port, password } or { error }.
- */
-function readStartInput(portText, passwordText) {
-  const portValue = String(portText).trim()
-  const port = parseInt(portValue, 10)
-  if (!/^[0-9]+$/.test(portValue) || port < 1 || port > 65535) {
-    return { error: 'Invalid port number. Please enter a number between 1 and 65535.' }
-  }
-  const password = String(passwordText).trim()
-  if (password === '') {
-    return { error: 'The password must not be empty.' }
-  }
-  return { port: port, password: password }
-}
-
-/**
- * Handle start server command - ask for the port and the password, then start
- */
-function handleStartServer() {
-  if (server) {
-    app.toast.warning('Server is already running on port ' + currentPort)
-    return
-  }
-
-  const dialog = app.dialogs.showModalDialogUsingTemplate(START_DIALOG_TEMPLATE, true)
-  const $dlg = dialog.getElement()
-  const $port = $dlg.find('.port')
-  const $password = $dlg.find('.password')
-  const $error = $dlg.find('.error')
-  const $copied = $dlg.find('.copied')
-
-  $port.val(String(DEFAULT_PORT))
-  $password.val(getSavedOrNewPassword())
-  $port.focus().select()
-
-  $dlg.find('.regenerate').click(function () {
-    $password.val(crypto.randomUUID())
-    $copied.hide()
-  })
-
-  $dlg.find('.copy').click(function () {
-    clipboard.writeText(String($password.val()).trim())
-    $copied.show()
-  })
-
-  $password.on('input', function () {
-    $copied.hide()
-  })
-
-  $dlg.find('.start').click(function () {
-    const input = readStartInput($port.val(), $password.val())
-    if (input.error) {
-      $error.text(input.error).show()
-      return
-    }
-    $dlg.data('returnValue', input)
-    dialog.close('ok')
-  })
-
-  dialog.then(function (result) {
-    if (result.buttonId !== 'ok') {
-      return
-    }
-    app.preferences.set(PASSWORD_PREFERENCE_KEY, result.returnValue.password)
-    startServer(result.returnValue.port, result.returnValue.password)
-  })
-}
-
-/**
- * Handle stop server command
- */
-function handleStopServer() {
-  stopServer()
-}
-
-/**
- * Initialize the extension
- */
+// Generated by npm run build. Edit extension.js and the handler sources.
+// Entry point for the single-file StarUML v8 extension. See scripts/build-extension.js.
 function init() {
-  app.commands.register('controller:start-server', handleStartServer)
-  app.commands.register('controller:stop-server', handleStopServer)
+    const route = createControllerRoute()
+    let paused = false
+    app.commands.register('controller:is-paused', function () {
+        return paused
+    })
+    function dispatch(method, url, body) {
+        if (paused) return { success: false, statusCode: 503, error: 'Controller requests paused in StarUML' }
+        if (typeof method !== 'string' || typeof url !== 'string') {
+            return { success: false, error: 'Expected method, path and optional JSON body.' }
+        }
+        return route(method, url, body)
+    }
+    // The optional REST bridge completes file, image and Mermaid operations.
+    app.commands.register('controller:bridge-request', dispatch)
+    app.commands.register('controller:request', function (method, url, body) {
+        if (paused || typeof url !== 'string') return dispatch(method, url, body)
+        const path = url.split('?')[0].replace(/\/$/, '')
+        const request = { method, path }
+        if (method === 'POST') {
+            if (path === '/api/project/save' || path === '/api/project/open') {
+                return { success: false, request, error: 'File paths require the REST bridge. Use controller:snapshot or controller:load with JSON.' }
+            }
+            if (path === '/api/mermaid/import') {
+                return { success: false, request, error: 'Use the built-in POST /generate_diagram endpoint.' }
+            }
+            if (path === '/api/project/export-doc' || path === '/api/project/export-all' ||
+                /^\/api\/diagrams\/[^/]+\/export$/.test(path)) {
+                return { success: false, request, error: 'Use POST /get_diagram_image_by_id for PNG, or the REST bridge for other exports.' }
+            }
+        }
+        const result = dispatch(method, url, body)
+        if (result.success && (path === '/api/status' || path === '')) {
+            result.data.transport = 'staruml-api'
+            result.data.allowedExportFormats = []
+            result.data.endpoints = result.data.endpoints.filter(entry =>
+                !/^POST\s+\/api\/(project\/(open|save|export-doc|export-all)|mermaid\/import|diagrams\/:id\/export)$/.test(entry))
+        }
+        return result
+    })
+    app.commands.register('controller:snapshot', function () {
+        if (paused) throw new Error('Controller requests paused in StarUML')
+        return app.repository.writeObject(app.project.getProject())
+    })
+    app.commands.register('controller:load', function (text) {
+        if (paused) throw new Error('Controller requests paused in StarUML')
+        const project = JSON.parse(text)
+        if (project?._type !== 'Project' || !project._id) throw new Error('Invalid MDJ project')
+        return app.project.loadFromJson(project).name
+    })
+    app.commands.register('controller:setup', function () {
+        return app.dialogs.showInfoDialog(
+            'StarUML Controller is ' + (paused ? 'paused' : 'ready') + '.\n\n' +
+            'Built-in API port: ' + app.preferences.get('apiServer.port', 58321) + '\n' +
+            'Allow access in StarUML when your client connects.\n\n' +
+            'Clients that use the legacy REST port require a separate bridge.'
+        )
+    }, 'StarUML Controller: Connection Status')
+    app.commands.register('controller:pause', function () {
+        paused = true
+        app.toast.info('StarUML Controller requests paused')
+    }, 'StarUML Controller: Pause Requests')
+    app.commands.register('controller:resume', function () {
+        paused = false
+        app.toast.info('StarUML Controller requests enabled')
+    }, 'StarUML Controller: Resume Requests')
 }
 
 exports.init = init
+
+function createControllerRoute() {
+    return (() => {
+        const factories = [function(module, exports) {
+/**
+ * REST API Handler for StarUML Controller
+ *
+ * Provides CRUD operations for ERD elements with input validation
+ * and detailed request/response logging.
+ */
+
+const ddlGenerator = load(1)
+const crudFactory = load(2)
+const { autoExpandFrame, fitFrameToViews, clearEdgeWaypoints } = load(3)
+const fileTransfer = load(4)
+
+// ============================================================
+// Family Configs & Routers
+// ============================================================
+
+const familyConfigs = [
+    load(5),
+    load(6),
+    load(7),
+    load(8),
+    load(9),
+    load(10),
+    load(11),
+    load(12),
+    load(13),
+    load(14),
+    load(15),
+    load(16),
+    load(17),
+    load(18),
+    load(19),
+    load(20),
+    load(21),
+    load(22),
+    load(23),
+    load(24),
+    load(25),
+    load(26),
+    load(27)
+]
+
+const familyRouters = familyConfigs.map(function (config) {
+    return crudFactory.createRouter(config)
+})
+
+// Collect all family endpoints for /api/status
+const familyEndpoints = []
+familyConfigs.forEach(function (config) {
+    const eps = crudFactory.getEndpointList(config)
+    eps.forEach(function (ep) {
+        familyEndpoints.push(ep)
+    })
+})
+
+// ============================================================
+// Constants
+// ============================================================
+
+// --- Sequence Diagram Constants ---
+
+const VALID_MESSAGE_SORTS = [
+    'synchCall', 'asynchCall', 'asynchSignal', 'createMessage', 'deleteMessage', 'reply'
+]
+
+const VALID_INTERACTION_OPERATORS = [
+    'alt', 'opt', 'par', 'loop', 'critical', 'neg', 'assert', 'strict', 'seq', 'ignore', 'consider', 'break'
+]
+
+// --- ERD Constants ---
+
+const ALLOWED_COLUMN_TYPES = [
+    'CHAR', 'VARCHAR', 'TEXT', 'CLOB',
+    'BOOLEAN',
+    'SMALLINT', 'INTEGER', 'INT', 'BIGINT', 'TINYINT',
+    'FLOAT', 'DOUBLE', 'REAL', 'DECIMAL', 'NUMERIC',
+    'DATE', 'TIME', 'DATETIME', 'TIMESTAMP', 'TIMESTAMPTZ',
+    'TEXT[]', 'CHAR(2)[]', 'INT4RANGE', 'DATERANGE', 'INT8RANGE',
+    'BLOB', 'BINARY', 'VARBINARY',
+    'UUID', 'JSON', 'JSONB', 'XML',
+    'SERIAL', 'BIGSERIAL'
+]
+
+const VALID_TAG_KINDS = [0, 1, 2, 3, 4]
+const TAG_KIND_LABELS = {
+    0: 'string', 1: 'boolean', 2: 'number', 3: 'reference', 4: 'hidden'
+}
+
+const SEQUENCE_PREFIX = 'sequence#'
+const INDEX_PREFIX = 'index#'
+const SEQUENCE_ALLOWED_FIELDS = ['name']
+const INDEX_ALLOWED_FIELDS = ['name', 'definition']
+
+// --- Generic Diagram Constants ---
+
+const ALLOWED_DIAGRAM_TYPES = [
+    // UML
+    'UMLClassDiagram', 'UMLPackageDiagram', 'UMLObjectDiagram',
+    'UMLComponentDiagram', 'UMLDeploymentDiagram', 'UMLUseCaseDiagram',
+    'UMLStatechartDiagram', 'UMLActivityDiagram', 'UMLCommunicationDiagram',
+    'UMLCompositeStructureDiagram', 'UMLProfileDiagram',
+    'UMLTimingDiagram', 'UMLInteractionOverviewDiagram', 'UMLInformationFlowDiagram',
+    // Flowchart / DFD
+    'FCFlowchartDiagram', 'DFDDiagram',
+    // BPMN / C4
+    'BPMNDiagram', 'C4Diagram',
+    // SysML
+    'SysMLRequirementDiagram', 'SysMLBlockDefinitionDiagram',
+    'SysMLInternalBlockDiagram', 'SysMLParametricDiagram',
+    // Wireframe / MindMap
+    'WFWireframeDiagram', 'MMMindmapDiagram',
+    // Cloud
+    'AWSDiagram', 'AzureDiagram', 'GCPDiagram'
+]
+
+const ALLOWED_NODE_TYPES = [
+    // Class diagram
+    'UMLClass', 'UMLInterface', 'UMLSignal', 'UMLDataType', 'UMLPrimitiveType',
+    'UMLEnumeration', 'UMLPackage', 'UMLModel', 'UMLSubsystem', 'UMLNaryAssociationNode',
+    // Use case diagram
+    'UMLActor', 'UMLUseCase', 'UMLUseCaseSubject',
+    // Activity diagram
+    'UMLAction', 'UMLObjectNode', 'UMLCentralBufferNode', 'UMLDataStoreNode',
+    'UMLInitialNode',
+    'UMLActivityFinalNode', 'UMLFlowFinalNode', 'UMLForkNode', 'UMLJoinNode',
+    'UMLMergeNode', 'UMLDecisionNode', 'UMLActivityPartition', 'UMLExpansionRegion',
+    'UMLActivityParameterNode', 'UMLInputPin', 'UMLOutputPin',
+    'UMLInputExpansionNode', 'UMLOutputExpansionNode', 'UMLInterruptibleActivityRegion',
+    'UMLStructuredActivityNode', 'UMLActivityEdgeConnector',
+    // State machine diagram
+    'UMLState', 'UMLSubmachineState', 'UMLPseudostate', 'UMLFinalState',
+    'UMLConnectionPointReference',
+    // Composite structure diagram
+    'UMLPort', 'UMLPart', 'UMLCollaboration', 'UMLCollaborationUse', 'UMLAssociationClass',
+    // Information flow diagram
+    'UMLInformationItem',
+    // Profile diagram
+    'UMLProfile', 'UMLStereotype', 'UMLMetaClass',
+    // Timing diagram
+    'UMLTimingState', 'UMLDurationConstraint', 'UMLTimeTick', 'UMLTimeConstraint',
+    // Interaction overview diagram
+    'UMLInteractionUseInOverview', 'UMLInteractionInOverview',
+    // Sequence diagram additional
+    'UMLEndpoint', 'UMLGate', 'UMLContinuation',
+    // Component diagram
+    'UMLComponent', 'UMLArtifact',
+    // Deployment diagram
+    'UMLNode', 'UMLArtifactInstance', 'UMLComponentInstance', 'UMLNodeInstance',
+    // Object diagram
+    'UMLObject',
+    // Communication diagram
+    'UMLLifeline',
+    // Flowchart
+    'FCProcess', 'FCTerminator', 'FCDecision', 'FCDelay', 'FCPredefinedProcess',
+    'FCAlternateProcess', 'FCData', 'FCDocument', 'FCMultiDocument', 'FCPreparation',
+    'FCDisplay', 'FCManualInput', 'FCManualOperation', 'FCCard', 'FCPunchedTape',
+    'FCConnector', 'FCOffPageConnector', 'FCOr', 'FCSummingJunction', 'FCCollate',
+    'FCSort', 'FCMerge', 'FCExtract', 'FCStoredData', 'FCDatabase',
+    'FCDirectAccessStorage', 'FCInternalStorage',
+    // DFD
+    'DFDExternalEntity', 'DFDProcess', 'DFDDataStore',
+    // BPMN
+    'BPMNParticipant', 'BPMNLane',
+    'BPMNCallActivity', 'BPMNTask', 'BPMNSendTask', 'BPMNReceiveTask', 'BPMNServiceTask',
+    'BPMNUserTask', 'BPMNManualTask', 'BPMNBusinessRuleTask', 'BPMNScriptTask',
+    'BPMNSubProcess', 'BPMNAdHocSubProcess', 'BPMNTransaction',
+    'BPMNChoreographyTask', 'BPMNSubChoreography',
+    'BPMNStartEvent', 'BPMNIntermediateThrowEvent', 'BPMNIntermediateCatchEvent',
+    'BPMNBoundaryEvent', 'BPMNEndEvent',
+    'BPMNExclusiveGateway', 'BPMNInclusiveGateway', 'BPMNComplexGateway',
+    'BPMNParallelGateway', 'BPMNEventBasedGateway',
+    'BPMNDataObject', 'BPMNDataStore', 'BPMNDataInput', 'BPMNDataOutput', 'BPMNMessage',
+    'BPMNConversation', 'BPMNSubConversation', 'BPMNCallConversation',
+    'BPMNTextAnnotation', 'BPMNGroup',
+    // C4
+    'C4Person', 'C4SoftwareSystem', 'C4Container', 'C4ContainerDatabase',
+    'C4ContainerWebApp', 'C4ContainerDesktopApp', 'C4ContainerMobileApp', 'C4Component', 'C4Element',
+    // SysML
+    'SysMLStakeholder', 'SysMLView', 'SysMLViewpoint', 'SysMLRequirement',
+    'SysMLBlock', 'SysMLValueType', 'SysMLInterfaceBlock', 'SysMLConstraintBlock',
+    'SysMLPart', 'SysMLReference', 'SysMLValue', 'SysMLPort', 'SysMLConstraintProperty', 'SysMLConstraintParameter',
+    // Wireframe
+    'WFFrame', 'WFMobileFrame', 'WFWebFrame', 'WFDesktopFrame',
+    'WFButton', 'WFText', 'WFRadio', 'WFCheckbox', 'WFSwitch', 'WFLink',
+    'WFTabList', 'WFTab', 'WFInput', 'WFDropdown', 'WFPanel', 'WFImage', 'WFSeparator', 'WFAvatar', 'WFSlider',
+    // MindMap
+    'MMNode',
+    // AWS
+    'AWSElement', 'AWSGroup', 'AWSGenericGroup', 'AWSAvailabilityZone',
+    'AWSSecurityGroup', 'AWSService', 'AWSResource', 'AWSGeneralResource', 'AWSCallout',
+    // Azure
+    'AzureElement', 'AzureGroup', 'AzureService', 'AzureCallout',
+    // GCP
+    'GCPElement', 'GCPUser', 'GCPZone', 'GCPProduct', 'GCPService'
+]
+
+const ALLOWED_RELATION_TYPES = [
+    // Class diagram
+    'UMLAssociation', 'UMLDependency', 'UMLGeneralization', 'UMLInterfaceRealization',
+    'UMLTemplateBinding', 'UMLContainment', 'UMLRealization',
+    // Use case diagram
+    'UMLInclude', 'UMLExtend',
+    // Activity diagram
+    'UMLControlFlow', 'UMLObjectFlow', 'UMLExceptionHandler', 'UMLActivityInterrupt',
+    // State machine diagram
+    'UMLTransition',
+    // Composite structure / Information flow
+    'UMLRoleBinding', 'UMLInformationFlow',
+    // Profile
+    'UMLExtension',
+    // Timing
+    'UMLTimeSegment',
+    // Component diagram
+    'UMLComponentRealization',
+    // Deployment diagram
+    'UMLDeployment', 'UMLCommunicationPath',
+    // Object diagram
+    'UMLLink',
+    // Communication diagram
+    'UMLConnector',
+    // Flowchart
+    'FCFlow',
+    // DFD
+    'DFDDataFlow',
+    // BPMN
+    'BPMNSequenceFlow', 'BPMNMessageFlow', 'BPMNAssociation',
+    'BPMNDataAssociation', 'BPMNMessageLink', 'BPMNConversationLink',
+    // C4
+    'C4Relationship',
+    // SysML
+    'SysMLConform', 'SysMLExpose', 'SysMLCopy', 'SysMLDeriveReqt',
+    'SysMLVerify', 'SysMLSatisfy', 'SysMLRefine', 'SysMLConnector',
+    // MindMap
+    'MMEdge',
+    // AWS
+    'AWSArrow',
+    // Azure
+    'AzureConnector',
+    // GCP
+    'GCPPath'
+]
+
+const ALLOWED_CHILD_TYPES = [
+    'UMLAttribute', 'UMLOperation', 'UMLParameter', 'UMLEnumerationLiteral',
+    'UMLPort', 'UMLReception', 'UMLExtensionPoint', 'UMLSlot',
+    'UMLTemplateParameter', 'UMLRegion', 'UMLConstraint',
+    'UMLInteractionOperand',
+    'SysMLProperty', 'SysMLOperation', 'SysMLFlowProperty',
+    'UMLInputPin', 'UMLOutputPin',
+    // BPMN Event Definitions
+    'BPMNCompensateEventDefinition', 'BPMNCancelEventDefinition',
+    'BPMNErrorEventDefinition', 'BPMNLinkEventDefinition',
+    'BPMNSignalEventDefinition', 'BPMNTimerEventDefinition',
+    'BPMNEscalationEventDefinition', 'BPMNMessageEventDefinition',
+    'BPMNTerminateEventDefinition', 'BPMNConditionalEventDefinition'
+]
+
+const CHILD_TYPE_DEFAULT_FIELDS = {
+    'UMLAttribute': 'attributes',
+    'UMLOperation': 'operations',
+    'UMLParameter': 'parameters',
+    'UMLEnumerationLiteral': 'literals',
+    'UMLPort': 'ports',
+    'UMLReception': 'receptions',
+    'UMLExtensionPoint': 'extensionPoints',
+    'UMLSlot': 'slots',
+    'UMLTemplateParameter': 'templateParameters',
+    'UMLRegion': 'regions',
+    'UMLConstraint': 'constraints',
+    'UMLInteractionOperand': 'operands',
+    'SysMLProperty': 'properties',
+    'SysMLOperation': 'operations',
+    'SysMLFlowProperty': 'flowProperties',
+    'UMLInputPin': 'inputs',
+    'UMLOutputPin': 'outputs',
+    'BPMNCompensateEventDefinition': 'eventDefinitions',
+    'BPMNCancelEventDefinition': 'eventDefinitions',
+    'BPMNErrorEventDefinition': 'eventDefinitions',
+    'BPMNLinkEventDefinition': 'eventDefinitions',
+    'BPMNSignalEventDefinition': 'eventDefinitions',
+    'BPMNTimerEventDefinition': 'eventDefinitions',
+    'BPMNEscalationEventDefinition': 'eventDefinitions',
+    'BPMNMessageEventDefinition': 'eventDefinitions',
+    'BPMNTerminateEventDefinition': 'eventDefinitions',
+    'BPMNConditionalEventDefinition': 'eventDefinitions'
+}
+
+const VALID_PSEUDOSTATE_KINDS = [
+    'initial', 'deepHistory', 'shallowHistory', 'join', 'fork',
+    'junction', 'choice', 'entryPoint', 'exitPoint'
+]
+
+const STYLE_ALLOWED_FIELDS = [
+    'fillColor', 'lineColor', 'fontColor', 'fontFace', 'fontSize',
+    'fontStyle', 'lineStyle', 'showShadow', 'autoResize', 'stereotypeDisplay',
+    'suppressAttributes', 'suppressOperations', 'suppressReceptions',
+    'suppressProperties'
+]
+
+const GENERIC_DIAGRAM_CREATE_FIELDS = ['type', 'name', 'parentId']
+const GENERIC_ELEMENT_CREATE_FIELDS = ['type', 'name', 'x1', 'y1', 'x2', 'y2', 'pseudostateKind', 'attachToViewId']
+const GENERIC_RELATION_CREATE_FIELDS = ['type', 'sourceId', 'targetId', 'name']
+// Types whose factory functions expect the diagram itself as parent (not diagram._parent).
+// These factory functions internally resolve the actual parent from the diagram.
+const DIAGRAM_AS_PARENT_TYPES = ['SysMLConstraintParameter']
+const GENERIC_CHILD_CREATE_FIELDS = ['type', 'name', 'field']
+const LAYOUT_ALLOWED_FIELDS = ['direction', 'separations', 'edgeLineStyle']
+const IMPORT_ALLOWED_FIELDS = ['file', 'parentId']
+const VALID_LAYOUT_DIRECTIONS = ['TB', 'BT', 'LR', 'RL']
+
+// ============================================================
+// Validation Helpers
+// ============================================================
+
+/**
+ * Check for unknown fields in body. Returns error string or null.
+ */
+function checkUnknownFields(body, allowedFields) {
+    const unknown = Object.keys(body).filter(function (k) {
+        return allowedFields.indexOf(k) === -1
+    })
+    if (unknown.length > 0) {
+        return 'Unknown field(s): ' + unknown.join(', ') + '. Allowed fields: ' + allowedFields.join(', ')
+    }
+    return null
+}
+
+/**
+ * Validate field type. Returns error string or null.
+ */
+function checkFieldType(body, field, expectedType) {
+    if (body[field] === undefined) {
+        return null
+    }
+    const val = body[field]
+    if (expectedType === 'string' && typeof val !== 'string') {
+        return 'Field "' + field + '" must be a string, got ' + typeof val
+    }
+    if (expectedType === 'boolean' && typeof val !== 'boolean') {
+        return 'Field "' + field + '" must be a boolean, got ' + typeof val
+    }
+    if (expectedType === 'number' && typeof val !== 'number') {
+        return 'Field "' + field + '" must be a number, got ' + typeof val
+    }
+    if (expectedType === 'object' && (typeof val !== 'object' || val === null || Array.isArray(val))) {
+        return 'Field "' + field + '" must be an object'
+    }
+    if (expectedType === 'string|null' && val !== null && typeof val !== 'string') {
+        return 'Field "' + field + '" must be a string or null, got ' + typeof val
+    }
+    return null
+}
+
+/**
+ * Validate column type value against ALLOWED_COLUMN_TYPES.
+ */
+function checkColumnType(value) {
+    if (value === undefined) {
+        return null
+    }
+    const upper = String(value).toUpperCase()
+    if (ALLOWED_COLUMN_TYPES.indexOf(upper) === -1) {
+        return 'Invalid column type "' + value + '". Allowed types: ' + ALLOWED_COLUMN_TYPES.join(', ')
+    }
+    return null
+}
+
+/**
+ * Validate tag kind value.
+ */
+function checkTagKind(value) {
+    if (value === undefined) {
+        return null
+    }
+    if (VALID_TAG_KINDS.indexOf(value) === -1) {
+        const labels = VALID_TAG_KINDS.map(function (k) { return k + '=' + TAG_KIND_LABELS[k] })
+        return 'Invalid tag kind ' + value + '. Allowed values: ' + labels.join(', ')
+    }
+    return null
+}
+
+/**
+ * Validate tag value type (string, number, or boolean).
+ */
+function checkTagValue(value) {
+    if (value === undefined) {
+        return null
+    }
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'boolean') {
+        return 'Field "value" must be a string, number, or boolean, got ' + typeof value
+    }
+    return null
+}
+
+/**
+ * Validate non-empty string.
+ */
+function checkNonEmptyString(body, field) {
+    if (body[field] === undefined) {
+        return null
+    }
+    if (typeof body[field] !== 'string' || body[field].trim() === '') {
+        return 'Field "' + field + '" must be a non-empty string'
+    }
+    return null
+}
+
+/**
+ * Run multiple validations. Returns first error or null.
+ */
+function validate(checks) {
+    for (let i = 0; i < checks.length; i++) {
+        if (checks[i]) {
+            return checks[i]
+        }
+    }
+    return null
+}
+
+/**
+ * Build a 400 error response with request context.
+ */
+function validationError(error, requestInfo, body) {
+    const result = { success: false, error: error, request: requestInfo }
+    if (body && Object.keys(body).length > 0) {
+        result.request = Object.assign({}, requestInfo, { body: body })
+    }
+    return result
+}
+
+// ============================================================
+// Serialization
+// ============================================================
+
+function serializeElement(elem) {
+    if (!elem) {
+        return null
+    }
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    return result
+}
+
+function serializeEntity(entity) {
+    const result = serializeElement(entity)
+    if (!result) {
+        return null
+    }
+    result.columns = (entity.columns || []).map(function (col) {
+        return serializeColumn(col)
+    })
+    result.tags = (entity.tags || []).filter(function (tag) {
+        return !isSequenceTag(tag) && !isIndexTag(tag)
+    }).map(function (tag) {
+        return serializeTag(tag)
+    })
+    if (entity._parent) {
+        result._parentId = entity._parent._id
+    }
+    return result
+}
+
+function serializeColumn(col) {
+    if (!col) {
+        return null
+    }
+    const result = {
+        _id: col._id,
+        _type: col.constructor.name,
+        name: col.name || '',
+        type: col.type || '',
+        length: col.length || '',
+        primaryKey: col.primaryKey || false,
+        foreignKey: col.foreignKey || false,
+        nullable: col.nullable || false,
+        unique: col.unique || false
+    }
+    if (col.documentation) {
+        result.documentation = col.documentation
+    }
+    if (col.referenceTo) {
+        result.referenceTo = col.referenceTo._id
+    }
+    if (col._parent) {
+        result._parentId = col._parent._id
+    }
+    result.tags = (col.tags || []).map(function (tag) {
+        return serializeTag(tag)
+    })
+    return result
+}
+
+function serializeTag(tag) {
+    if (!tag) {
+        return null
+    }
+    const result = {
+        _id: tag._id,
+        _type: tag.constructor.name,
+        name: tag.name || '',
+        kind: tag.kind,
+        value: tag.value
+    }
+    if (tag._parent) {
+        result._parentId = tag._parent._id
+    }
+    return result
+}
+
+function serializeSequence(tag) {
+    if (!tag) {
+        return null
+    }
+    return {
+        _id: tag._id,
+        _type: 'Sequence',
+        name: sequenceNameFromTag(tag),
+        value: tag.value,
+        _parentId: tag._parent ? tag._parent._id : null
+    }
+}
+
+function serializeIndex(tag) {
+    if (!tag) {
+        return null
+    }
+    return {
+        _id: tag._id,
+        _type: 'Index',
+        name: indexNameFromTag(tag),
+        definition: tag.value,
+        _parentId: tag._parent ? tag._parent._id : null
+    }
+}
+
+function serializeRelationship(rel) {
+    if (!rel) {
+        return null
+    }
+    const result = {
+        _id: rel._id,
+        _type: rel.constructor.name,
+        name: rel.name || '',
+        identifying: rel.identifying || false
+    }
+    if (rel.end1) {
+        result.end1 = {
+            name: rel.end1.name || '',
+            cardinality: rel.end1.cardinality || '',
+            reference: rel.end1.reference ? rel.end1.reference._id : null
+        }
+    }
+    if (rel.end2) {
+        result.end2 = {
+            name: rel.end2.name || '',
+            cardinality: rel.end2.cardinality || '',
+            reference: rel.end2.reference ? rel.end2.reference._id : null
+        }
+    }
+    if (rel._parent) {
+        result._parentId = rel._parent._id
+    }
+    return result
+}
+
+function serializeDiagram(diagram) {
+    if (!diagram) {
+        return null
+    }
+    const result = serializeElement(diagram)
+    const entityIds = []
+    if (diagram.ownedViews) {
+        diagram.ownedViews.forEach(function (view) {
+            if (view.model && view.model instanceof type.ERDEntity) {
+                entityIds.push(view.model._id)
+            }
+        })
+    }
+    result.entityIds = entityIds
+    if (diagram._parent) {
+        result._parentId = diagram._parent._id
+    }
+    return result
+}
+
+function serializeGenericDiagram(diagram) {
+    if (!diagram) {
+        return null
+    }
+    return {
+        _id: diagram._id,
+        _type: diagram.constructor.name,
+        name: diagram.name || '',
+        _parentId: diagram._parent ? diagram._parent._id : null
+    }
+}
+
+function serializeNoteView(view) {
+    if (!view) {
+        return null
+    }
+    return {
+        _id: view._id,
+        _type: view.constructor.name,
+        text: view.text || '',
+        left: view.left !== undefined ? view.left : 0,
+        top: view.top !== undefined ? view.top : 0,
+        width: view.width !== undefined ? view.width : 0,
+        height: view.height !== undefined ? view.height : 0
+    }
+}
+
+function serializeNoteLinkView(view) {
+    if (!view) {
+        return null
+    }
+    return {
+        _id: view._id,
+        _type: view.constructor.name,
+        noteId: view.tail ? view.tail._id : null,
+        targetId: view.head ? view.head._id : null
+    }
+}
+
+function serializeFreeLineView(view) {
+    if (!view) {
+        return null
+    }
+    const result = {
+        _id: view._id,
+        _type: view.constructor.name
+    }
+    // Points is a StarUML Points collection: view.points.points is the internal array
+    if (view.points) {
+        let pts = null
+        if (typeof view.points.count === 'function' && view.points.count() >= 2) {
+            const p1 = view.points.getPoint(0)
+            const p2 = view.points.getPoint(view.points.count() - 1)
+            pts = { p1: p1, p2: p2 }
+        } else if (view.points.points && view.points.points.length >= 2) {
+            pts = { p1: view.points.points[0], p2: view.points.points[view.points.points.length - 1] }
+        }
+        if (pts) {
+            result.x1 = pts.p1.x
+            result.y1 = pts.p1.y
+            result.x2 = pts.p2.x
+            result.y2 = pts.p2.y
+        }
+    }
+    return result
+}
+
+function serializeViewInfo(view) {
+    if (!view) {
+        return null
+    }
+    const result = {
+        _id: view._id,
+        _type: view.constructor.name
+    }
+    if (view.model) {
+        result.modelId = view.model._id
+    }
+    if (view.left !== undefined) {
+        result.left = view.left
+    }
+    if (view.top !== undefined) {
+        result.top = view.top
+    }
+    if (view.width !== undefined) {
+        result.width = view.width
+    }
+    if (view.height !== undefined) {
+        result.height = view.height
+    }
+    return result
+}
+
+// ============================================================
+// Helpers
+// ============================================================
+
+function findById(id) {
+    return app.repository.get(id) || null
+}
+
+function isSequenceTag(tag) {
+    return tag && tag.name && tag.name.indexOf(SEQUENCE_PREFIX) === 0
+}
+
+function isIndexTag(tag) {
+    return tag && tag.name && tag.name.indexOf(INDEX_PREFIX) === 0
+}
+
+function sequenceNameFromTag(tag) {
+    return tag.name.substring(SEQUENCE_PREFIX.length)
+}
+
+function indexNameFromTag(tag) {
+    return tag.name.substring(INDEX_PREFIX.length)
+}
+
+/**
+ * Find columns in other entities that reference the given column via referenceTo.
+ */
+function findColumnsReferencingColumn(columnId) {
+    const allColumns = app.repository.select('@ERDColumn')
+    const result = []
+    for (let i = 0; i < allColumns.length; i++) {
+        const col = allColumns[i]
+        if (col.referenceTo && col.referenceTo._id === columnId) {
+            result.push({
+                columnId: col._id,
+                columnName: col.name,
+                entityId: col._parent ? col._parent._id : null,
+                entityName: col._parent ? col._parent.name : ''
+            })
+        }
+    }
+    return result
+}
+
+/**
+ * Find columns in other entities that reference any column of the given entity via referenceTo.
+ */
+function findColumnsReferencingEntity(entityId) {
+    const entity = findById(entityId)
+    if (!entity) {
+        return []
+    }
+    const entityColumnIds = {}
+    const entityColumnNames = {}
+    const columns = entity.columns || []
+    for (let i = 0; i < columns.length; i++) {
+        entityColumnIds[columns[i]._id] = true
+        entityColumnNames[columns[i]._id] = columns[i].name
+    }
+    const allColumns = app.repository.select('@ERDColumn')
+    const result = []
+    for (let j = 0; j < allColumns.length; j++) {
+        const col = allColumns[j]
+        if (col.referenceTo && entityColumnIds[col.referenceTo._id]) {
+            if (col._parent && col._parent._id === entityId) {
+                continue
+            }
+            result.push({
+                columnId: col._id,
+                columnName: col.name,
+                entityId: col._parent ? col._parent._id : null,
+                entityName: col._parent ? col._parent.name : '',
+                referencedColumnId: col.referenceTo._id,
+                referencedColumnName: entityColumnNames[col.referenceTo._id] || ''
+            })
+        }
+    }
+    return result
+}
+
+/**
+ * Find relationships that reference the given entity via end1 or end2.
+ */
+function findRelationshipsReferencingEntity(entityId) {
+    const allRels = app.repository.select('@ERDRelationship')
+    const result = []
+    for (let i = 0; i < allRels.length; i++) {
+        const rel = allRels[i]
+        const ends = []
+        if (rel.end1 && rel.end1.reference && rel.end1.reference._id === entityId) {
+            ends.push('end1')
+        }
+        if (rel.end2 && rel.end2.reference && rel.end2.reference._id === entityId) {
+            ends.push('end2')
+        }
+        if (ends.length > 0) {
+            result.push({
+                relationshipId: rel._id,
+                relationshipName: rel.name || rel._id,
+                ends: ends
+            })
+        }
+    }
+    return result
+}
+
+// ============================================================
+// Route Handlers
+// ============================================================
+
+const ENTITY_ALLOWED_FIELDS = ['parentId', 'name', 'documentation', 'diagramId', 'x1', 'y1', 'x2', 'y2']
+const ENTITY_UPDATE_FIELDS = ['name', 'documentation']
+const COLUMN_ALLOWED_FIELDS = ['name', 'type', 'length', 'primaryKey', 'foreignKey', 'nullable', 'unique', 'documentation', 'referenceToId']
+const TAG_ALLOWED_FIELDS = ['name', 'kind', 'value']
+const RELATIONSHIP_ALLOWED_FIELDS = ['parentId', 'name', 'identifying', 'end1', 'end2', 'diagramId']
+const RELATIONSHIP_UPDATE_FIELDS = ['name', 'identifying', 'end1', 'end2']
+const RELATIONSHIP_END_CREATE_FIELDS = ['reference', 'name', 'cardinality']
+const RELATIONSHIP_END_FIELDS = ['name', 'cardinality', 'reference']
+const DATA_MODEL_ALLOWED_FIELDS = ['name']
+const DATA_MODEL_UPDATE_FIELDS = ['name']
+const DIAGRAM_ALLOWED_FIELDS = ['parentId', 'name']
+const DIAGRAM_UPDATE_FIELDS = ['name']
+
+// --- Generic / Cross-diagram Constants ---
+const NOTE_ALLOWED_FIELDS = ['text', 'x1', 'y1', 'x2', 'y2']
+const NOTE_UPDATE_FIELDS = ['text']
+const NOTE_LINK_ALLOWED_FIELDS = ['noteId', 'targetId']
+const FREE_LINE_ALLOWED_FIELDS = ['x1', 'y1', 'x2', 'y2']
+const VIEW_UPDATE_FIELDS = ['left', 'top', 'width', 'height']
+const GENERIC_ELEMENT_UPDATE_FIELDS = ['name', 'documentation']
+const EXPORT_ALLOWED_FIELDS = ['format']
+const VALID_EXPORT_FORMATS = ['png', 'jpeg', 'svg', 'pdf']
+
+// --- Shape (view-only) Constants ---
+const ALLOWED_SHAPE_TYPES = ['Text', 'TextBox', 'Rect', 'RoundRect', 'Ellipse', 'Hyperlink', 'Image', 'UMLFrame']
+const SHAPE_CREATE_FIELDS = ['type', 'text', 'url', 'imageFile', 'x1', 'y1', 'x2', 'y2']
+const SHAPE_UPDATE_FIELDS = ['text', 'url', 'imageFile']
+const SHAPE_VIEW_TYPE_MAP = {
+    'UMLTextView': 'Text',
+    'UMLTextBoxView': 'TextBox',
+    'RectangleView': 'Rect',
+    'RoundRectView': 'RoundRect',
+    'EllipseView': 'Ellipse',
+    'HyperlinkView': 'Hyperlink',
+    'ImageView': 'Image',
+    'UMLFrameView': 'UMLFrame'
+}
+const SHAPE_VIEW_TYPES = Object.keys(SHAPE_VIEW_TYPE_MAP)
+
+// --- Diagrams ---
+
+function getDiagrams(reqInfo) {
+    const diagrams = app.repository.select('@ERDDiagram')
+    return {
+        success: true,
+        message: 'Retrieved ' + diagrams.length + ' diagram(s)',
+        request: reqInfo,
+        data: diagrams.map(function (d) { return serializeDiagram(d) })
+    }
+}
+
+function getDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+        return { success: false, error: 'Diagram not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved diagram "' + diagram.name + '"',
+        request: reqInfo,
+        data: serializeDiagram(diagram)
+    }
+}
+
+function createDiagram(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, DIAGRAM_ALLOWED_FIELDS),
+        checkFieldType(body, 'parentId', 'string'),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.parentId) {
+        return validationError('Field "parentId" is required', reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const parent = findById(body.parentId)
+    if (!parent || !(parent instanceof type.ERDDataModel)) {
+        return validationError('parentId must refer to an ERDDataModel. Not found or wrong type: ' + body.parentId, reqInfo, body)
+    }
+
+    const diagram = app.factory.createDiagram({
+        id: 'ERDDiagram',
+        parent: parent,
+        diagramInitializer: function (d) {
+            d.name = body.name || 'ERDDiagram1'
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created diagram "' + diagram.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeDiagram(diagram)
+    }
+}
+
+function updateDiagram(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, DIAGRAM_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + DIAGRAM_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+        return { success: false, error: 'Diagram not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(diagram, 'name', body.name)
+        updated.push('name')
+    }
+
+    return {
+        success: true,
+        message: 'Updated diagram "' + diagram.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeDiagram(diagram)
+    }
+}
+
+function deleteDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+        return { success: false, error: 'Diagram not found: ' + id, request: reqInfo }
+    }
+    const name = diagram.name
+    app.engine.deleteElements([diagram], [])
+    return {
+        success: true,
+        message: 'Deleted diagram "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Data Models ---
+
+function getDataModels(reqInfo) {
+    const models = app.repository.select('@ERDDataModel')
+    return {
+        success: true,
+        message: 'Retrieved ' + models.length + ' data model(s)',
+        request: reqInfo,
+        data: models.map(function (m) { return serializeElement(m) })
+    }
+}
+
+function getDataModel(id, reqInfo) {
+    const dm = findById(id)
+    if (!dm || !(dm instanceof type.ERDDataModel)) {
+        return { success: false, error: 'Data model not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved data model "' + dm.name + '"',
+        request: reqInfo,
+        data: serializeElement(dm)
+    }
+}
+
+function createDataModel(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, DATA_MODEL_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const project = app.repository.select('@Project')[0]
+    if (!project) {
+        return validationError('No project found. Open a project first.', reqInfo, body)
+    }
+
+    const dm = app.factory.createModel({
+        id: 'ERDDataModel',
+        parent: project,
+        modelInitializer: function (m) {
+            m.name = body.name || 'ERDDataModel1'
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created data model "' + dm.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeElement(dm)
+    }
+}
+
+function updateDataModel(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, DATA_MODEL_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + DATA_MODEL_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const dm = findById(id)
+    if (!dm || !(dm instanceof type.ERDDataModel)) {
+        return { success: false, error: 'Data model not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(dm, 'name', body.name)
+        updated.push('name')
+    }
+
+    return {
+        success: true,
+        message: 'Updated data model "' + dm.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeElement(dm)
+    }
+}
+
+function deleteDataModel(id, reqInfo) {
+    const dm = findById(id)
+    if (!dm || !(dm instanceof type.ERDDataModel)) {
+        return { success: false, error: 'Data model not found: ' + id, request: reqInfo }
+    }
+    const name = dm.name
+
+    // Safety check: block deletion if entities, relationships, or diagrams exist under this data model
+    const entities = app.repository.select('@ERDEntity').filter(function (e) {
+        return e._parent && e._parent._id === id
+    })
+    const relationships = app.repository.select('@ERDRelationship').filter(function (r) {
+        // ERDRelationship's _parent is set to an Entity, not the DataModel.
+        // Walk up the parent chain to find if this relationship belongs to this data model.
+        let p = r._parent
+        while (p) {
+            if (p._id === id) {
+                return true
+            }
+            p = p._parent
+        }
+        return false
+    })
+    const diagrams = app.repository.select('@ERDDiagram').filter(function (d) {
+        return d._parent && d._parent._id === id
+    })
+
+    if (entities.length > 0 || relationships.length > 0 || diagrams.length > 0) {
+        return validationError(
+            'Cannot delete data model "' + name + '": ' + entities.length + ' entity(ies), ' + relationships.length + ' relationship(s), and ' + diagrams.length + ' diagram(s) exist under it. Delete them first.',
+            reqInfo
+        )
+    }
+
+    app.engine.deleteElements([dm], [])
+    return {
+        success: true,
+        message: 'Deleted data model "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Entities ---
+
+function getEntities(query, reqInfo) {
+    const allowedParams = ['dataModelId', 'diagramId']
+    const unknownParams = Object.keys(query).filter(function (k) {
+        return allowedParams.indexOf(k) === -1
+    })
+    if (unknownParams.length > 0) {
+        return validationError('Unknown query parameter(s): ' + unknownParams.join(', ') + '. Allowed: ' + allowedParams.join(', '), reqInfo)
+    }
+
+    let entities = app.repository.select('@ERDEntity')
+
+    if (query.dataModelId) {
+        const dm = findById(query.dataModelId)
+        if (!dm || !(dm instanceof type.ERDDataModel)) {
+            return { success: false, error: 'Data model not found: ' + query.dataModelId, request: reqInfo }
+        }
+        entities = entities.filter(function (e) {
+            return e._parent && e._parent._id === query.dataModelId
+        })
+    }
+    if (query.diagramId) {
+        const diagram = findById(query.diagramId)
+        if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+            return { success: false, error: 'Diagram not found: ' + query.diagramId, request: reqInfo }
+        }
+        const entityIdSet = {}
+        const views = diagram.ownedViews || []
+        views.forEach(function (view) {
+            if (view.model && view.model instanceof type.ERDEntity) {
+                entityIdSet[view.model._id] = true
+            }
+        })
+        entities = entities.filter(function (e) {
+            return entityIdSet[e._id]
+        })
+    }
+
+    return {
+        success: true,
+        message: 'Retrieved ' + entities.length + ' entity(ies)',
+        request: reqInfo,
+        data: entities.map(function (e) { return serializeEntity(e) })
+    }
+}
+
+function getEntity(id, reqInfo) {
+    const entity = findById(id)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved entity "' + entity.name + '"',
+        request: reqInfo,
+        data: serializeEntity(entity)
+    }
+}
+
+function createEntity(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, ENTITY_ALLOWED_FIELDS),
+        checkFieldType(body, 'parentId', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.parentId) {
+        return validationError('Field "parentId" is required', reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const parent = findById(body.parentId)
+    if (!parent || !(parent instanceof type.ERDDataModel)) {
+        return validationError('parentId must refer to an ERDDataModel. Not found or wrong type: ' + body.parentId, reqInfo, body)
+    }
+
+    const options = {
+        id: 'ERDEntity',
+        parent: parent,
+        modelInitializer: function (elem) {
+            elem.name = body.name || 'NewEntity'
+            if (body.documentation !== undefined) {
+                elem.documentation = body.documentation
+            }
+        }
+    }
+
+    if (body.diagramId) {
+        const diagram = findById(body.diagramId)
+        if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+            return validationError('diagramId must refer to an ERDDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+        }
+        options.diagram = diagram
+        options.x1 = body.x1 !== undefined ? body.x1 : 100
+        options.y1 = body.y1 !== undefined ? body.y1 : 100
+        options.x2 = body.x2 !== undefined ? body.x2 : 300
+        options.y2 = body.y2 !== undefined ? body.y2 : 200
+        const view = app.factory.createModelAndView(options)
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created entity "' + view.model.name + '" with view on diagram "' + diagram.name + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeEntity(view.model)
+        }
+    }
+
+    const entity = app.factory.createModel(options)
+    return {
+        success: true,
+        message: 'Created entity "' + entity.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeEntity(entity)
+    }
+}
+
+function updateEntity(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, ENTITY_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + ENTITY_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const entity = findById(id)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(entity, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(entity, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated entity "' + entity.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeEntity(entity)
+    }
+}
+
+function deleteEntity(id, reqInfo) {
+    const entity = findById(id)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + id, request: reqInfo }
+    }
+    const name = entity.name
+
+    // Check referential integrity: columns in other entities referencing this entity's columns
+    const referencingCols = findColumnsReferencingEntity(id)
+    if (referencingCols.length > 0) {
+        const colDetails = referencingCols.map(function (ref) {
+            return ref.entityName + '.' + ref.columnName + ' (column ' + ref.columnId + ') references ' + name + '.' + ref.referencedColumnName + ' (column ' + ref.referencedColumnId + ')'
+        })
+        return validationError(
+            'Cannot delete entity "' + name + '": ' + referencingCols.length + ' column(s) in other entities reference columns of this entity. ' + colDetails.join(', '),
+            reqInfo
+        )
+    }
+
+    // Check referential integrity: relationships referencing this entity
+    const referencingRels = findRelationshipsReferencingEntity(id)
+    if (referencingRels.length > 0) {
+        const relDetails = referencingRels.map(function (ref) {
+            return ref.relationshipName + ' (relationship ' + ref.relationshipId + ') references via ' + ref.ends.join(', ')
+        })
+        return validationError(
+            'Cannot delete entity "' + name + '": ' + referencingRels.length + ' relationship(s) reference this entity. ' + relDetails.join(', '),
+            reqInfo
+        )
+    }
+
+    app.engine.deleteElements([entity], [])
+    return {
+        success: true,
+        message: 'Deleted entity "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Columns ---
+
+function getColumns(entityId, reqInfo) {
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: reqInfo }
+    }
+    const cols = entity.columns || []
+    return {
+        success: true,
+        message: 'Retrieved ' + cols.length + ' column(s) from entity "' + entity.name + '"',
+        request: reqInfo,
+        data: cols.map(function (c) { return serializeColumn(c) })
+    }
+}
+
+function createColumn(entityId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, COLUMN_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'length', 'string'),
+        checkFieldType(body, 'primaryKey', 'boolean'),
+        checkFieldType(body, 'foreignKey', 'boolean'),
+        checkFieldType(body, 'nullable', 'boolean'),
+        checkFieldType(body, 'unique', 'boolean'),
+        checkFieldType(body, 'documentation', 'string'),
+        checkFieldType(body, 'referenceToId', 'string'),
+        checkColumnType(body.type)
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.referenceToId) {
+        const refCol = findById(body.referenceToId)
+        if (!refCol || !(refCol instanceof type.ERDColumn)) {
+            return validationError('referenceToId must refer to an ERDColumn. Not found or wrong type: ' + body.referenceToId, reqInfo, body)
+        }
+    }
+
+    const col = app.factory.createModel({
+        id: 'ERDColumn',
+        parent: entity,
+        field: 'columns',
+        modelInitializer: function (c) {
+            c.name = body.name || 'new_column'
+            if (body.type !== undefined) {
+                c.type = body.type.toUpperCase()
+            }
+            if (body.length !== undefined) {
+                c.length = body.length
+            }
+            if (body.primaryKey !== undefined) {
+                c.primaryKey = body.primaryKey
+            }
+            if (body.foreignKey !== undefined) {
+                c.foreignKey = body.foreignKey
+            }
+            if (body.nullable !== undefined) {
+                c.nullable = body.nullable
+            }
+            if (body.unique !== undefined) {
+                c.unique = body.unique
+            }
+            if (body.documentation !== undefined) {
+                c.documentation = body.documentation
+            }
+            if (body.referenceToId) {
+                const ref = findById(body.referenceToId)
+                if (ref) {
+                    c.referenceTo = ref
+                }
+            }
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created column "' + col.name + '" in entity "' + entity.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeColumn(col)
+    }
+}
+
+function getColumn(id, reqInfo) {
+    const col = findById(id)
+    if (!col || !(col instanceof type.ERDColumn)) {
+        return { success: false, error: 'Column not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved column "' + col.name + '"',
+        request: reqInfo,
+        data: serializeColumn(col)
+    }
+}
+
+function updateColumn(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, COLUMN_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'length', 'string'),
+        checkFieldType(body, 'primaryKey', 'boolean'),
+        checkFieldType(body, 'foreignKey', 'boolean'),
+        checkFieldType(body, 'nullable', 'boolean'),
+        checkFieldType(body, 'unique', 'boolean'),
+        checkFieldType(body, 'documentation', 'string'),
+        checkFieldType(body, 'referenceToId', 'string|null'),
+        checkColumnType(body.type)
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + COLUMN_ALLOWED_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const col = findById(id)
+    if (!col || !(col instanceof type.ERDColumn)) {
+        return { success: false, error: 'Column not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.referenceToId !== undefined && body.referenceToId !== null) {
+        if (body.referenceToId === id) {
+            return validationError('A column cannot reference itself via referenceToId', reqInfo, body)
+        }
+        const refCol = findById(body.referenceToId)
+        if (!refCol || !(refCol instanceof type.ERDColumn)) {
+            return validationError('referenceToId must refer to an ERDColumn. Not found or wrong type: ' + body.referenceToId, reqInfo, body)
+        }
+    }
+
+    const updated = []
+    const simpleProps = ['name', 'length', 'primaryKey', 'foreignKey', 'nullable', 'unique', 'documentation']
+    simpleProps.forEach(function (prop) {
+        if (body[prop] !== undefined) {
+            app.engine.setProperty(col, prop, body[prop])
+            updated.push(prop)
+        }
+    })
+    if (body.type !== undefined) {
+        app.engine.setProperty(col, 'type', body.type.toUpperCase())
+        updated.push('type')
+    }
+    if (body.referenceToId !== undefined) {
+        if (body.referenceToId === null) {
+            app.engine.setProperty(col, 'referenceTo', null)
+        } else {
+            const ref = findById(body.referenceToId)
+            if (ref) {
+                app.engine.setProperty(col, 'referenceTo', ref)
+            }
+        }
+        updated.push('referenceTo')
+    }
+
+    return {
+        success: true,
+        message: 'Updated column "' + col.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeColumn(col)
+    }
+}
+
+function deleteColumn(id, reqInfo) {
+    const col = findById(id)
+    if (!col || !(col instanceof type.ERDColumn)) {
+        return { success: false, error: 'Column not found: ' + id, request: reqInfo }
+    }
+    const name = col.name
+
+    // Check referential integrity: other columns referencing this column via referenceTo
+    const referencingCols = findColumnsReferencingColumn(id)
+    if (referencingCols.length > 0) {
+        const colDetails = referencingCols.map(function (ref) {
+            return ref.entityName + '.' + ref.columnName + ' (column ' + ref.columnId + ')'
+        })
+        return validationError(
+            'Cannot delete column "' + name + '": ' + referencingCols.length + ' column(s) reference this column via referenceTo. ' + colDetails.join(', '),
+            reqInfo
+        )
+    }
+
+    app.engine.deleteElements([col], [])
+    return {
+        success: true,
+        message: 'Deleted column "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Tags ---
+
+function getTags(elementId, reqInfo) {
+    const elem = findById(elementId)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + elementId, request: reqInfo }
+    }
+    const tags = elem.tags || []
+    return {
+        success: true,
+        message: 'Retrieved ' + tags.length + ' tag(s) from "' + (elem.name || elementId) + '"',
+        request: reqInfo,
+        data: tags.map(function (t) { return serializeTag(t) })
+    }
+}
+
+function createTag(elementId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, TAG_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'kind', 'number'),
+        checkTagKind(body.kind),
+        checkTagValue(body.value)
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const elem = findById(elementId)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + elementId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const tag = app.factory.createModel({
+        id: 'Tag',
+        parent: elem,
+        field: 'tags',
+        modelInitializer: function (t) {
+            t.name = body.name || 'new_tag'
+            if (body.kind !== undefined) {
+                t.kind = body.kind
+            }
+            if (body.value !== undefined) {
+                t.value = body.value
+            }
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created tag "' + tag.name + '" on "' + (elem.name || elementId) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeTag(tag)
+    }
+}
+
+function getTag(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag)) {
+        return { success: false, error: 'Tag not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved tag "' + tag.name + '"',
+        request: reqInfo,
+        data: serializeTag(tag)
+    }
+}
+
+function updateTag(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, TAG_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'kind', 'number'),
+        checkTagKind(body.kind),
+        checkTagValue(body.value)
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + TAG_ALLOWED_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag)) {
+        return { success: false, error: 'Tag not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(tag, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.kind !== undefined) {
+        app.engine.setProperty(tag, 'kind', body.kind)
+        updated.push('kind')
+    }
+    if (body.value !== undefined) {
+        app.engine.setProperty(tag, 'value', body.value)
+        updated.push('value')
+    }
+
+    return {
+        success: true,
+        message: 'Updated tag "' + tag.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeTag(tag)
+    }
+}
+
+function deleteTag(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag)) {
+        return { success: false, error: 'Tag not found: ' + id, request: reqInfo }
+    }
+    const name = tag.name
+    app.engine.deleteElements([tag], [])
+    return {
+        success: true,
+        message: 'Deleted tag "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Sequences ---
+
+function getSequences(entityId, reqInfo) {
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: reqInfo }
+    }
+    const tags = entity.tags || []
+    const sequences = tags.filter(isSequenceTag)
+    return {
+        success: true,
+        message: 'Retrieved ' + sequences.length + ' sequence(s) from entity "' + entity.name + '"',
+        request: reqInfo,
+        data: sequences.map(function (t) { return serializeSequence(t) })
+    }
+}
+
+function createSequence(entityId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SEQUENCE_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkNonEmptyString(body, 'name')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.name) {
+        return validationError('Field "name" is required', reqInfo, body)
+    }
+
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    // Check for duplicate sequence name on same entity
+    const existing = (entity.tags || []).filter(isSequenceTag)
+    for (let i = 0; i < existing.length; i++) {
+        if (sequenceNameFromTag(existing[i]) === body.name) {
+            return validationError('Sequence "' + body.name + '" already exists on entity "' + entity.name + '"', reqInfo, body)
+        }
+    }
+
+    const tagName = SEQUENCE_PREFIX + body.name
+    const tagValue = 'CREATE SEQUENCE ' + body.name
+
+    const tag = app.factory.createModel({
+        id: 'Tag',
+        parent: entity,
+        field: 'tags',
+        modelInitializer: function (t) {
+            t.name = tagName
+            t.kind = 0
+            t.value = tagValue
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created sequence "' + body.name + '" on entity "' + entity.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeSequence(tag)
+    }
+}
+
+function getSequence(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isSequenceTag(tag)) {
+        return { success: false, error: 'Sequence not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved sequence "' + sequenceNameFromTag(tag) + '"',
+        request: reqInfo,
+        data: serializeSequence(tag)
+    }
+}
+
+function updateSequence(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SEQUENCE_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkNonEmptyString(body, 'name')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + SEQUENCE_ALLOWED_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isSequenceTag(tag)) {
+        return { success: false, error: 'Sequence not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.name !== undefined) {
+        // Check for duplicate on same entity
+        const parent = tag._parent
+        if (parent) {
+            const existing = (parent.tags || []).filter(isSequenceTag)
+            for (let i = 0; i < existing.length; i++) {
+                if (existing[i]._id !== id && sequenceNameFromTag(existing[i]) === body.name) {
+                    return validationError('Sequence "' + body.name + '" already exists on entity "' + parent.name + '"', reqInfo, body)
+                }
+            }
+        }
+
+        const newTagName = SEQUENCE_PREFIX + body.name
+        const newTagValue = 'CREATE SEQUENCE ' + body.name
+        app.engine.setProperty(tag, 'name', newTagName)
+        app.engine.setProperty(tag, 'value', newTagValue)
+    }
+
+    return {
+        success: true,
+        message: 'Updated sequence "' + sequenceNameFromTag(tag) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeSequence(tag)
+    }
+}
+
+function deleteSequence(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isSequenceTag(tag)) {
+        return { success: false, error: 'Sequence not found: ' + id, request: reqInfo }
+    }
+    const name = sequenceNameFromTag(tag)
+    app.engine.deleteElements([tag], [])
+    return {
+        success: true,
+        message: 'Deleted sequence "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Indexes ---
+
+function getIndexes(entityId, reqInfo) {
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: reqInfo }
+    }
+    const tags = entity.tags || []
+    const indexes = tags.filter(isIndexTag)
+    return {
+        success: true,
+        message: 'Retrieved ' + indexes.length + ' index(es) from entity "' + entity.name + '"',
+        request: reqInfo,
+        data: indexes.map(function (t) { return serializeIndex(t) })
+    }
+}
+
+function createIndex(entityId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INDEX_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'definition', 'string'),
+        checkNonEmptyString(body, 'name'),
+        checkNonEmptyString(body, 'definition')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.name) {
+        return validationError('Field "name" is required', reqInfo, body)
+    }
+    if (!body.definition) {
+        return validationError('Field "definition" is required', reqInfo, body)
+    }
+
+    const entity = findById(entityId)
+    if (!entity || !(entity instanceof type.ERDEntity)) {
+        return { success: false, error: 'Entity not found: ' + entityId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    // Check for duplicate index name on same entity
+    const existing = (entity.tags || []).filter(isIndexTag)
+    for (let i = 0; i < existing.length; i++) {
+        if (indexNameFromTag(existing[i]) === body.name) {
+            return validationError('Index "' + body.name + '" already exists on entity "' + entity.name + '"', reqInfo, body)
+        }
+    }
+
+    const tagName = INDEX_PREFIX + body.name
+
+    const tag = app.factory.createModel({
+        id: 'Tag',
+        parent: entity,
+        field: 'tags',
+        modelInitializer: function (t) {
+            t.name = tagName
+            t.kind = 0
+            t.value = body.definition
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created index "' + body.name + '" on entity "' + entity.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeIndex(tag)
+    }
+}
+
+function getIndex(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isIndexTag(tag)) {
+        return { success: false, error: 'Index not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved index "' + indexNameFromTag(tag) + '"',
+        request: reqInfo,
+        data: serializeIndex(tag)
+    }
+}
+
+function updateIndex(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INDEX_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'definition', 'string'),
+        checkNonEmptyString(body, 'name'),
+        checkNonEmptyString(body, 'definition')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + INDEX_ALLOWED_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isIndexTag(tag)) {
+        return { success: false, error: 'Index not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+
+    if (body.name !== undefined) {
+        // Check for duplicate on same entity
+        const parent = tag._parent
+        if (parent) {
+            const existing = (parent.tags || []).filter(isIndexTag)
+            for (let i = 0; i < existing.length; i++) {
+                if (existing[i]._id !== id && indexNameFromTag(existing[i]) === body.name) {
+                    return validationError('Index "' + body.name + '" already exists on entity "' + parent.name + '"', reqInfo, body)
+                }
+            }
+        }
+        app.engine.setProperty(tag, 'name', INDEX_PREFIX + body.name)
+        updated.push('name')
+    }
+
+    if (body.definition !== undefined) {
+        app.engine.setProperty(tag, 'value', body.definition)
+        updated.push('definition')
+    }
+
+    return {
+        success: true,
+        message: 'Updated index "' + indexNameFromTag(tag) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeIndex(tag)
+    }
+}
+
+function deleteIndex(id, reqInfo) {
+    const tag = findById(id)
+    if (!tag || !(tag instanceof type.Tag) || !isIndexTag(tag)) {
+        return { success: false, error: 'Index not found: ' + id, request: reqInfo }
+    }
+    const name = indexNameFromTag(tag)
+    app.engine.deleteElements([tag], [])
+    return {
+        success: true,
+        message: 'Deleted index "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Relationships ---
+
+function getRelationships(query, reqInfo) {
+    const allowedParams = ['dataModelId']
+    const unknownParams = Object.keys(query).filter(function (k) {
+        return allowedParams.indexOf(k) === -1
+    })
+    if (unknownParams.length > 0) {
+        return validationError('Unknown query parameter(s): ' + unknownParams.join(', ') + '. Allowed: ' + allowedParams.join(', '), reqInfo)
+    }
+
+    let rels = app.repository.select('@ERDRelationship')
+
+    if (query.dataModelId) {
+        const dm = findById(query.dataModelId)
+        if (!dm || !(dm instanceof type.ERDDataModel)) {
+            return { success: false, error: 'Data model not found: ' + query.dataModelId, request: reqInfo }
+        }
+        rels = rels.filter(function (r) {
+            let current = r._parent
+            while (current) {
+                if (current._id === query.dataModelId) {
+                    return true
+                }
+                current = current._parent
+            }
+            return false
+        })
+    }
+
+    return {
+        success: true,
+        message: 'Retrieved ' + rels.length + ' relationship(s)',
+        request: reqInfo,
+        data: rels.map(function (r) { return serializeRelationship(r) })
+    }
+}
+
+function createRelationship(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, RELATIONSHIP_ALLOWED_FIELDS),
+        checkFieldType(body, 'parentId', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'identifying', 'boolean'),
+        checkFieldType(body, 'end1', 'object'),
+        checkFieldType(body, 'end2', 'object'),
+        checkFieldType(body, 'diagramId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.parentId) {
+        return validationError('Field "parentId" is required', reqInfo, body)
+    }
+    if (!body.end1 || !body.end1.reference) {
+        return validationError('Field "end1.reference" is required', reqInfo, body)
+    }
+    if (!body.end2 || !body.end2.reference) {
+        return validationError('Field "end2.reference" is required', reqInfo, body)
+    }
+
+    // Validate end1/end2 sub-fields
+    const end1Err = validate([
+        checkUnknownFields(body.end1, RELATIONSHIP_END_CREATE_FIELDS),
+        checkFieldType(body.end1, 'reference', 'string'),
+        checkFieldType(body.end1, 'name', 'string'),
+        checkFieldType(body.end1, 'cardinality', 'string')
+    ])
+    if (end1Err) {
+        return validationError('end1: ' + end1Err, reqInfo, body)
+    }
+    const end2Err = validate([
+        checkUnknownFields(body.end2, RELATIONSHIP_END_CREATE_FIELDS),
+        checkFieldType(body.end2, 'reference', 'string'),
+        checkFieldType(body.end2, 'name', 'string'),
+        checkFieldType(body.end2, 'cardinality', 'string')
+    ])
+    if (end2Err) {
+        return validationError('end2: ' + end2Err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const parent = findById(body.parentId)
+    if (!parent || !(parent instanceof type.ERDDataModel)) {
+        return validationError('parentId must refer to an ERDDataModel. Not found or wrong type: ' + body.parentId, reqInfo, body)
+    }
+
+    const entity1 = findById(body.end1.reference)
+    if (!entity1 || !(entity1 instanceof type.ERDEntity)) {
+        return validationError('end1.reference must refer to an ERDEntity. Not found or wrong type: ' + body.end1.reference, reqInfo, body)
+    }
+
+    const entity2 = findById(body.end2.reference)
+    if (!entity2 || !(entity2 instanceof type.ERDEntity)) {
+        return validationError('end2.reference must refer to an ERDEntity. Not found or wrong type: ' + body.end2.reference, reqInfo, body)
+    }
+
+    // diagramId is required for relationship creation (StarUML requires diagram context)
+    if (!body.diagramId) {
+        return validationError('Field "diagramId" is required for relationship creation', reqInfo, body)
+    }
+
+    const diagram = findById(body.diagramId)
+    if (!diagram || !(diagram instanceof type.ERDDiagram)) {
+        return validationError('diagramId must refer to an ERDDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+    }
+
+    // Find entity views on the diagram
+    const tailView = findViewOnDiagram(diagram, entity1._id)
+    const headView = findViewOnDiagram(diagram, entity2._id)
+
+    if (!tailView) {
+        return validationError('end1 entity "' + entity1.name + '" does not have a view on diagram "' + diagram.name + '". Add the entity to the diagram first.', reqInfo, body)
+    }
+    if (!headView) {
+        return validationError('end2 entity "' + entity2.name + '" does not have a view on diagram "' + diagram.name + '". Add the entity to the diagram first.', reqInfo, body)
+    }
+
+    const options = {
+        id: 'ERDRelationship',
+        parent: parent,
+        diagram: diagram,
+        tailModel: entity1,
+        headModel: entity2,
+        tailView: tailView,
+        headView: headView,
+        modelInitializer: function (rel) {
+            rel.name = body.name || ''
+            if (body.identifying !== undefined) {
+                rel.identifying = body.identifying
+            }
+        }
+    }
+
+    const view = app.factory.createModelAndView(options)
+    if (!view || !view.model) {
+        return { success: false, error: 'Failed to create relationship. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+    const rel = view.model
+
+    // Set end1 properties
+    if (rel.end1) {
+        app.engine.setProperty(rel.end1, 'reference', entity1)
+        app.engine.setProperty(rel.end1, 'cardinality', body.end1.cardinality || '1')
+        if (body.end1.name !== undefined) {
+            app.engine.setProperty(rel.end1, 'name', body.end1.name)
+        }
+    }
+
+    // Set end2 properties
+    if (rel.end2) {
+        app.engine.setProperty(rel.end2, 'reference', entity2)
+        app.engine.setProperty(rel.end2, 'cardinality', body.end2.cardinality || '0..*')
+        if (body.end2.name !== undefined) {
+            app.engine.setProperty(rel.end2, 'name', body.end2.name)
+        }
+    }
+
+    autoExpandFrame(diagram)
+    return {
+        success: true,
+        message: 'Created relationship "' + (rel.name || rel._id) + '" with view on diagram "' + diagram.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeRelationship(rel)
+    }
+}
+
+function getRelationship(id, reqInfo) {
+    const rel = findById(id)
+    if (!rel || !(rel instanceof type.ERDRelationship)) {
+        return { success: false, error: 'Relationship not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved relationship "' + (rel.name || rel._id) + '"',
+        request: reqInfo,
+        data: serializeRelationship(rel)
+    }
+}
+
+function updateRelationship(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, RELATIONSHIP_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'identifying', 'boolean'),
+        checkFieldType(body, 'end1', 'object'),
+        checkFieldType(body, 'end2', 'object')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + RELATIONSHIP_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    // Validate end1/end2 sub-fields
+    if (body.end1) {
+        const end1Err = validate([
+            checkUnknownFields(body.end1, RELATIONSHIP_END_FIELDS),
+            checkFieldType(body.end1, 'name', 'string'),
+            checkFieldType(body.end1, 'cardinality', 'string'),
+            checkFieldType(body.end1, 'reference', 'string')
+        ])
+        if (end1Err) {
+            return validationError('end1: ' + end1Err, reqInfo, body)
+        }
+    }
+    if (body.end2) {
+        const end2Err = validate([
+            checkUnknownFields(body.end2, RELATIONSHIP_END_FIELDS),
+            checkFieldType(body.end2, 'name', 'string'),
+            checkFieldType(body.end2, 'cardinality', 'string'),
+            checkFieldType(body.end2, 'reference', 'string')
+        ])
+        if (end2Err) {
+            return validationError('end2: ' + end2Err, reqInfo, body)
+        }
+    }
+
+    // Reject empty end objects
+    if (body.end1 && Object.keys(body.end1).length === 0) {
+        return validationError('end1: At least one sub-field must be provided. Allowed fields: ' + RELATIONSHIP_END_FIELDS.join(', '), reqInfo, body)
+    }
+    if (body.end2 && Object.keys(body.end2).length === 0) {
+        return validationError('end2: At least one sub-field must be provided. Allowed fields: ' + RELATIONSHIP_END_FIELDS.join(', '), reqInfo, body)
+    }
+
+    // Validate reference entities if provided
+    if (body.end1 && body.end1.reference !== undefined) {
+        const refEntity1 = findById(body.end1.reference)
+        if (!refEntity1 || !(refEntity1 instanceof type.ERDEntity)) {
+            return validationError('end1.reference must refer to an ERDEntity. Not found or wrong type: ' + body.end1.reference, reqInfo, body)
+        }
+    }
+    if (body.end2 && body.end2.reference !== undefined) {
+        const refEntity2 = findById(body.end2.reference)
+        if (!refEntity2 || !(refEntity2 instanceof type.ERDEntity)) {
+            return validationError('end2.reference must refer to an ERDEntity. Not found or wrong type: ' + body.end2.reference, reqInfo, body)
+        }
+    }
+
+    const rel = findById(id)
+    if (!rel || !(rel instanceof type.ERDRelationship)) {
+        return { success: false, error: 'Relationship not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(rel, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.identifying !== undefined) {
+        app.engine.setProperty(rel, 'identifying', body.identifying)
+        updated.push('identifying')
+    }
+    if (body.end1 && rel.end1) {
+        if (body.end1.name !== undefined) {
+            app.engine.setProperty(rel.end1, 'name', body.end1.name)
+            updated.push('end1.name')
+        }
+        if (body.end1.cardinality !== undefined) {
+            app.engine.setProperty(rel.end1, 'cardinality', body.end1.cardinality)
+            updated.push('end1.cardinality')
+        }
+        if (body.end1.reference !== undefined) {
+            const entity1 = findById(body.end1.reference)
+            app.engine.setProperty(rel.end1, 'reference', entity1)
+            updated.push('end1.reference')
+        }
+    }
+    if (body.end2 && rel.end2) {
+        if (body.end2.name !== undefined) {
+            app.engine.setProperty(rel.end2, 'name', body.end2.name)
+            updated.push('end2.name')
+        }
+        if (body.end2.cardinality !== undefined) {
+            app.engine.setProperty(rel.end2, 'cardinality', body.end2.cardinality)
+            updated.push('end2.cardinality')
+        }
+        if (body.end2.reference !== undefined) {
+            const entity2 = findById(body.end2.reference)
+            app.engine.setProperty(rel.end2, 'reference', entity2)
+            updated.push('end2.reference')
+        }
+    }
+
+    return {
+        success: true,
+        message: 'Updated relationship "' + (rel.name || rel._id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeRelationship(rel)
+    }
+}
+
+function deleteRelationship(id, reqInfo) {
+    const rel = findById(id)
+    if (!rel || !(rel instanceof type.ERDRelationship)) {
+        return { success: false, error: 'Relationship not found: ' + id, request: reqInfo }
+    }
+    const name = rel.name || rel._id
+    app.engine.deleteElements([rel], [])
+    return {
+        success: true,
+        message: 'Deleted relationship "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// ============================================================
+// Sequence Diagram - Serialization
+// ============================================================
+
+function serializeInteraction(interaction) {
+    if (!interaction) {
+        return null
+    }
+    const result = serializeElement(interaction)
+    result.participants = (interaction.participants || []).map(function (p) {
+        return { _id: p._id, name: p.name || '' }
+    })
+    result.messages = (interaction.messages || []).map(function (m) {
+        return { _id: m._id, name: m.name || '' }
+    })
+    result.fragments = (interaction.fragments || []).map(function (f) {
+        return { _id: f._id, _type: f.constructor.name, name: f.name || '' }
+    })
+    if (interaction._parent) {
+        result._parentId = interaction._parent._id
+    }
+    return result
+}
+
+function serializeSeqDiagram(diagram) {
+    if (!diagram) {
+        return null
+    }
+    const result = serializeElement(diagram)
+    const lifelineIds = []
+    if (diagram.ownedViews) {
+        diagram.ownedViews.forEach(function (view) {
+            if (view.model && view.model instanceof type.UMLLifeline) {
+                if (lifelineIds.indexOf(view.model._id) === -1) {
+                    lifelineIds.push(view.model._id)
+                }
+            }
+        })
+    }
+    result.lifelineIds = lifelineIds
+    if (diagram._parent) {
+        result._parentId = diagram._parent._id
+    }
+    return result
+}
+
+function serializeLifeline(lifeline) {
+    if (!lifeline) {
+        return null
+    }
+    const result = serializeElement(lifeline)
+    if (lifeline.represent) {
+        result.represent = lifeline.represent._id
+    }
+    if (lifeline._parent) {
+        result._parentId = lifeline._parent._id
+    }
+    return result
+}
+
+function serializeMessage(msg) {
+    if (!msg) {
+        return null
+    }
+    const result = {
+        _id: msg._id,
+        _type: msg.constructor.name,
+        name: msg.name || '',
+        messageSort: msg.messageSort || 'synchCall'
+    }
+    if (msg.source) {
+        result.source = msg.source._id
+    }
+    if (msg.target) {
+        result.target = msg.target._id
+    }
+    if (msg.signature) {
+        result.signature = msg.signature._id
+    }
+    if (msg.connector) {
+        result.connector = msg.connector._id
+    }
+    if (msg.documentation) {
+        result.documentation = msg.documentation
+    }
+    if (msg._parent) {
+        result._parentId = msg._parent._id
+    }
+    return result
+}
+
+function serializeCombinedFragment(fragment) {
+    if (!fragment) {
+        return null
+    }
+    const result = {
+        _id: fragment._id,
+        _type: fragment.constructor.name,
+        name: fragment.name || '',
+        interactionOperator: fragment.interactionOperator || 'alt'
+    }
+    result.operands = (fragment.operands || []).map(function (op) {
+        return { _id: op._id, name: op.name || '', guard: op.guard || '' }
+    })
+    if (fragment.documentation) {
+        result.documentation = fragment.documentation
+    }
+    if (fragment._parent) {
+        result._parentId = fragment._parent._id
+    }
+    return result
+}
+
+function serializeInteractionOperand(operand) {
+    if (!operand) {
+        return null
+    }
+    const result = {
+        _id: operand._id,
+        _type: operand.constructor.name,
+        name: operand.name || '',
+        guard: operand.guard || ''
+    }
+    if (operand.documentation) {
+        result.documentation = operand.documentation
+    }
+    if (operand._parent) {
+        result._parentId = operand._parent._id
+    }
+    return result
+}
+
+function serializeStateInvariant(si) {
+    if (!si) {
+        return null
+    }
+    const result = {
+        _id: si._id,
+        _type: si.constructor.name,
+        name: si.name || ''
+    }
+    if (si.covered) {
+        result.covered = si.covered._id
+    }
+    if (si.invariant) {
+        result.invariant = si.invariant
+    }
+    if (si.documentation) {
+        result.documentation = si.documentation
+    }
+    if (si._parent) {
+        result._parentId = si._parent._id
+    }
+    return result
+}
+
+function serializeInteractionUse(iu) {
+    if (!iu) {
+        return null
+    }
+    const result = {
+        _id: iu._id,
+        _type: iu.constructor.name,
+        name: iu.name || ''
+    }
+    if (iu.refersTo) {
+        result.refersTo = iu.refersTo._id
+    }
+    if (iu.arguments) {
+        result.arguments = iu.arguments
+    }
+    if (iu.returnValue) {
+        result.returnValue = iu.returnValue
+    }
+    if (iu.documentation) {
+        result.documentation = iu.documentation
+    }
+    if (iu._parent) {
+        result._parentId = iu._parent._id
+    }
+    return result
+}
+
+// ============================================================
+// Sequence Diagram - Helpers
+// ============================================================
+
+/**
+ * Find a view for a given model on a specific diagram.
+ */
+function findViewOnDiagram(diagram, modelId) {
+    if (!diagram || !diagram.ownedViews) {
+        return null
+    }
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const view = diagram.ownedViews[i]
+        if (view.model && view.model._id === modelId) {
+            return view
+        }
+    }
+    return null
+}
+
+/**
+ * Find a view on a diagram by view _id or model _id.
+ */
+function findViewOnDiagramByAnyId(diagram, id) {
+    if (!diagram || !diagram.ownedViews) {
+        return null
+    }
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const view = diagram.ownedViews[i]
+        if (view._id === id) {
+            return view
+        }
+        if (view.model && view.model._id === id) {
+            return view
+        }
+    }
+    return null
+}
+
+/**
+ * Find messages that reference the given lifeline as source or target.
+ */
+function findMessagesReferencingLifeline(lifelineId) {
+    const allMsgs = app.repository.select('@UMLMessage')
+    const result = []
+    for (let i = 0; i < allMsgs.length; i++) {
+        const msg = allMsgs[i]
+        const refs = []
+        if (msg.source && msg.source._id === lifelineId) {
+            refs.push('source')
+        }
+        if (msg.target && msg.target._id === lifelineId) {
+            refs.push('target')
+        }
+        if (refs.length > 0) {
+            result.push({
+                messageId: msg._id,
+                messageName: msg.name || msg._id,
+                refs: refs
+            })
+        }
+    }
+    return result
+}
+
+/**
+ * Find state invariants that reference the given lifeline via covered.
+ */
+function findStateInvariantsReferencingLifeline(lifelineId) {
+    const allSI = app.repository.select('@UMLStateInvariant')
+    const result = []
+    for (let i = 0; i < allSI.length; i++) {
+        const si = allSI[i]
+        if (si.covered && si.covered._id === lifelineId) {
+            result.push({
+                stateInvariantId: si._id,
+                stateInvariantName: si.name || si._id
+            })
+        }
+    }
+    return result
+}
+
+// ============================================================
+// Sequence Diagram - Route Handlers
+// ============================================================
+
+// --- Allowed Fields ---
+
+const INTERACTION_ALLOWED_FIELDS = ['name', 'documentation']
+const INTERACTION_UPDATE_FIELDS = ['name', 'documentation']
+const SEQ_DIAGRAM_ALLOWED_FIELDS = ['parentId', 'name', 'width', 'height', 'documentation']
+const SEQ_DIAGRAM_UPDATE_FIELDS = ['name', 'documentation']
+const LIFELINE_ALLOWED_FIELDS = ['name', 'documentation', 'diagramId', 'x', 'y', 'height']
+const LIFELINE_UPDATE_FIELDS = ['name', 'documentation']
+const MESSAGE_ALLOWED_FIELDS = ['name', 'messageSort', 'source', 'target', 'diagramId', 'y', 'x', 'activationHeight', 'documentation', 'messageType']
+const VALID_MESSAGE_TYPES = ['UMLMessage', 'UMLFoundMessage', 'UMLLostMessage']
+const MESSAGE_UPDATE_FIELDS = ['name', 'messageSort', 'documentation']
+const COMBINED_FRAGMENT_ALLOWED_FIELDS = ['name', 'interactionOperator', 'diagramId', 'x', 'y', 'width', 'height', 'documentation']
+const COMBINED_FRAGMENT_UPDATE_FIELDS = ['name', 'interactionOperator', 'documentation']
+const OPERAND_ALLOWED_FIELDS = ['name', 'guard', 'documentation']
+const OPERAND_UPDATE_FIELDS = ['name', 'guard', 'documentation']
+const STATE_INVARIANT_ALLOWED_FIELDS = ['name', 'covered', 'invariant', 'diagramId', 'x', 'y', 'documentation']
+const STATE_INVARIANT_UPDATE_FIELDS = ['name', 'covered', 'invariant', 'documentation']
+const INTERACTION_USE_ALLOWED_FIELDS = ['name', 'refersTo', 'arguments', 'returnValue', 'diagramId', 'x', 'y', 'width', 'height', 'documentation']
+const INTERACTION_USE_UPDATE_FIELDS = ['name', 'refersTo', 'arguments', 'returnValue', 'documentation']
+
+// --- Interactions ---
+
+function getInteractions(reqInfo) {
+    const interactions = app.repository.select('@UMLInteraction')
+    return {
+        success: true,
+        message: 'Retrieved ' + interactions.length + ' interaction(s)',
+        request: reqInfo,
+        data: interactions.map(function (i) { return serializeInteraction(i) })
+    }
+}
+
+function getInteraction(id, reqInfo) {
+    const interaction = findById(id)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: serializeInteraction(interaction)
+    }
+}
+
+function createInteraction(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INTERACTION_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const project = app.repository.select('@Project')[0]
+    if (!project) {
+        return validationError('No project found. Open a project first.', reqInfo, body)
+    }
+
+    // StarUML requires UMLInteraction to be under UMLCollaboration for proper diagram support.
+    // Auto-create a UMLCollaboration under Project if one doesn't exist.
+    // Scope to collaborations under this project to avoid using unrelated ones.
+    let collaboration = app.repository.select('@UMLCollaboration').filter(function (c) {
+        return c._parent && c._parent._id === project._id
+    })[0]
+    if (!collaboration) {
+        collaboration = app.factory.createModel({
+            id: 'UMLCollaboration',
+            parent: project,
+            modelInitializer: function (m) {
+                m.name = 'Collaborations'
+            }
+        })
+    }
+
+    const interaction = app.factory.createModel({
+        id: 'UMLInteraction',
+        parent: collaboration,
+        modelInitializer: function (m) {
+            m.name = body.name || 'Interaction1'
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created interaction "' + interaction.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteraction(interaction)
+    }
+}
+
+function updateInteraction(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INTERACTION_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + INTERACTION_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const interaction = findById(id)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(interaction, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(interaction, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated interaction "' + interaction.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteraction(interaction)
+    }
+}
+
+function deleteInteraction(id, reqInfo) {
+    const interaction = findById(id)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + id, request: reqInfo }
+    }
+    const name = interaction.name
+
+    // Auto-cleanup UMLEndpoints (auto-created by FoundMessage/LostMessage)
+    const endpoints = (interaction.participants || []).filter(function (p) {
+        return p instanceof type.UMLEndpoint
+    })
+    if (endpoints.length > 0) {
+        app.engine.deleteElements(endpoints, [])
+    }
+
+    // Safety check: block deletion if lifelines, messages, fragments, or diagrams exist
+    const lifelines = (interaction.participants || [])
+    const messages = (interaction.messages || [])
+    const fragments = (interaction.fragments || [])
+    const diagrams = app.repository.select('@UMLSequenceDiagram').filter(function (d) {
+        return d._parent && d._parent._id === id
+    })
+
+    if (lifelines.length > 0 || messages.length > 0 || fragments.length > 0 || diagrams.length > 0) {
+        return validationError(
+            'Cannot delete interaction "' + name + '": ' + lifelines.length + ' lifeline(s), ' + messages.length + ' message(s), ' + fragments.length + ' fragment(s), and ' + diagrams.length + ' diagram(s) exist under it. Delete them first.',
+            reqInfo
+        )
+    }
+
+    const parent = interaction._parent
+    app.engine.deleteElements([interaction], [])
+
+    // Clean up auto-created UMLCollaboration if it became empty
+    if (parent && parent instanceof type.UMLCollaboration && parent._parent) {
+        const remaining = (parent.ownedElements || []).length
+        if (remaining === 0) {
+            app.engine.deleteElements([parent], [])
+        }
+    }
+
+    return {
+        success: true,
+        message: 'Deleted interaction "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Sequence Diagrams ---
+
+function getSeqDiagrams(reqInfo) {
+    const diagrams = app.repository.select('@UMLSequenceDiagram')
+    return {
+        success: true,
+        message: 'Retrieved ' + diagrams.length + ' sequence diagram(s)',
+        request: reqInfo,
+        data: diagrams.map(function (d) { return serializeSeqDiagram(d) })
+    }
+}
+
+function getSeqDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+        return { success: false, error: 'Sequence diagram not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved sequence diagram "' + diagram.name + '"',
+        request: reqInfo,
+        data: serializeSeqDiagram(diagram)
+    }
+}
+
+function createSeqDiagram(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SEQ_DIAGRAM_ALLOWED_FIELDS),
+        checkFieldType(body, 'parentId', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'width', 'number'),
+        checkFieldType(body, 'height', 'number'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.parentId) {
+        return validationError('Field "parentId" is required', reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const parent = findById(body.parentId)
+    if (!parent || !(parent instanceof type.UMLInteraction)) {
+        return validationError('parentId must refer to a UMLInteraction. Not found or wrong type: ' + body.parentId, reqInfo, body)
+    }
+
+    const diagram = app.factory.createDiagram({
+        id: 'UMLSequenceDiagram',
+        parent: parent,
+        diagramInitializer: function (d) {
+            d.name = body.name || 'SequenceDiagram1'
+            if (body.documentation !== undefined) {
+                d.documentation = body.documentation
+            }
+        }
+    })
+
+    // Resize frame if width/height specified
+    if (body.width !== undefined || body.height !== undefined) {
+        const frameView = (diagram.ownedViews || []).filter(function (v) {
+            return v.constructor && v.constructor.name === 'UMLFrameView'
+        })[0]
+        if (frameView) {
+            if (body.width !== undefined) {
+                app.engine.setProperty(frameView, 'width', body.width)
+            }
+            if (body.height !== undefined) {
+                app.engine.setProperty(frameView, 'height', body.height)
+            }
+        }
+    }
+
+    return {
+        success: true,
+        message: 'Created sequence diagram "' + diagram.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeSeqDiagram(diagram)
+    }
+}
+
+function updateSeqDiagram(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SEQ_DIAGRAM_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + SEQ_DIAGRAM_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+        return { success: false, error: 'Sequence diagram not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(diagram, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(diagram, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated sequence diagram "' + diagram.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeSeqDiagram(diagram)
+    }
+}
+
+function deleteSeqDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+        return { success: false, error: 'Sequence diagram not found: ' + id, request: reqInfo }
+    }
+    const name = diagram.name
+    app.engine.deleteElements([diagram], [])
+    return {
+        success: true,
+        message: 'Deleted sequence diagram "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Lifelines ---
+
+function getLifelines(interactionId, reqInfo) {
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: reqInfo }
+    }
+    const lifelines = interaction.participants || []
+    return {
+        success: true,
+        message: 'Retrieved ' + lifelines.length + ' lifeline(s) from interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: lifelines.map(function (l) { return serializeLifeline(l) })
+    }
+}
+
+function createLifeline(interactionId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, LIFELINE_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'y', 'number'),
+        checkFieldType(body, 'height', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.diagramId) {
+        const diagram = findById(body.diagramId)
+        if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+            return validationError('diagramId must refer to a UMLSequenceDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+        }
+        const options = {
+            id: 'UMLLifeline',
+            parent: interaction,
+            diagram: diagram,
+            x1: body.x !== undefined ? body.x : 100,
+            y1: body.y !== undefined ? body.y : 50,
+            x2: (body.x !== undefined ? body.x : 100) + 100,
+            y2: (body.y !== undefined ? body.y : 50) + (body.height !== undefined ? body.height : 200),
+            modelInitializer: function (m) {
+                m.name = body.name || 'Lifeline1'
+                if (body.documentation !== undefined) {
+                    m.documentation = body.documentation
+                }
+            }
+        }
+        const view = app.factory.createModelAndView(options)
+        if (!view || !view.model) {
+            return { success: false, error: 'Failed to create lifeline view on diagram. Ensure the interaction has a valid parent hierarchy (UMLCollaboration).', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created lifeline "' + view.model.name + '" with view on diagram "' + diagram.name + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeLifeline(view.model)
+        }
+    }
+
+    const lifeline = app.factory.createModel({
+        id: 'UMLLifeline',
+        parent: interaction,
+        field: 'participants',
+        modelInitializer: function (m) {
+            m.name = body.name || 'Lifeline1'
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    if (!lifeline) {
+        return { success: false, error: 'Failed to create lifeline model. Ensure the interaction has a valid parent hierarchy (UMLCollaboration).', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    return {
+        success: true,
+        message: 'Created lifeline "' + lifeline.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeLifeline(lifeline)
+    }
+}
+
+function getLifeline(id, reqInfo) {
+    const lifeline = findById(id)
+    if (!lifeline || !(lifeline instanceof type.UMLLifeline)) {
+        return { success: false, error: 'Lifeline not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved lifeline "' + lifeline.name + '"',
+        request: reqInfo,
+        data: serializeLifeline(lifeline)
+    }
+}
+
+function updateLifeline(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, LIFELINE_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + LIFELINE_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const lifeline = findById(id)
+    if (!lifeline || !(lifeline instanceof type.UMLLifeline)) {
+        return { success: false, error: 'Lifeline not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(lifeline, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(lifeline, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated lifeline "' + lifeline.name + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeLifeline(lifeline)
+    }
+}
+
+function deleteLifeline(id, reqInfo) {
+    const lifeline = findById(id)
+    if (!lifeline || !(lifeline instanceof type.UMLLifeline)) {
+        return { success: false, error: 'Lifeline not found: ' + id, request: reqInfo }
+    }
+    const name = lifeline.name
+
+    // Check referential integrity: messages referencing this lifeline
+    const referencingMsgs = findMessagesReferencingLifeline(id)
+    if (referencingMsgs.length > 0) {
+        const msgDetails = referencingMsgs.map(function (ref) {
+            return ref.messageName + ' (' + ref.refs.join(', ') + ')'
+        })
+        return validationError(
+            'Cannot delete lifeline "' + name + '": ' + referencingMsgs.length + ' message(s) reference this lifeline. ' + msgDetails.join(', '),
+            reqInfo
+        )
+    }
+
+    // Check referential integrity: state invariants referencing this lifeline
+    const referencingSI = findStateInvariantsReferencingLifeline(id)
+    if (referencingSI.length > 0) {
+        const siDetails = referencingSI.map(function (ref) {
+            return ref.stateInvariantName + ' (' + ref.stateInvariantId + ')'
+        })
+        return validationError(
+            'Cannot delete lifeline "' + name + '": ' + referencingSI.length + ' state invariant(s) reference this lifeline. ' + siDetails.join(', '),
+            reqInfo
+        )
+    }
+
+    const elementsToDelete = [lifeline]
+    if (lifeline.represent) {
+        elementsToDelete.push(lifeline.represent)
+    }
+    app.engine.deleteElements(elementsToDelete, [])
+    return {
+        success: true,
+        message: 'Deleted lifeline "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Messages ---
+
+function getMessages(interactionId, reqInfo) {
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: reqInfo }
+    }
+    const messages = interaction.messages || []
+    return {
+        success: true,
+        message: 'Retrieved ' + messages.length + ' message(s) from interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: messages.map(function (m) { return serializeMessage(m) })
+    }
+}
+
+function createMessage(interactionId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, MESSAGE_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'messageSort', 'string'),
+        checkFieldType(body, 'messageType', 'string'),
+        checkFieldType(body, 'source', 'string'),
+        checkFieldType(body, 'target', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'y', 'number'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'activationHeight', 'number'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const msgType = body.messageType || 'UMLMessage'
+    if (VALID_MESSAGE_TYPES.indexOf(msgType) === -1) {
+        return validationError('Invalid messageType "' + msgType + '". Allowed values: ' + VALID_MESSAGE_TYPES.join(', '), reqInfo, body)
+    }
+
+    if (body.messageSort !== undefined && VALID_MESSAGE_SORTS.indexOf(body.messageSort) === -1) {
+        return validationError('Invalid messageSort "' + body.messageSort + '". Allowed values: ' + VALID_MESSAGE_SORTS.join(', '), reqInfo, body)
+    }
+
+    // Validate required fields based on messageType
+    if (msgType === 'UMLFoundMessage') {
+        if (!body.target) {
+            return validationError('Field "target" is required for UMLFoundMessage (target lifeline ID)', reqInfo, body)
+        }
+    } else if (msgType === 'UMLLostMessage') {
+        if (!body.source) {
+            return validationError('Field "source" is required for UMLLostMessage (source lifeline ID)', reqInfo, body)
+        }
+    } else {
+        if (!body.source) {
+            return validationError('Field "source" is required (lifeline ID)', reqInfo, body)
+        }
+        if (!body.target) {
+            return validationError('Field "target" is required (lifeline ID)', reqInfo, body)
+        }
+    }
+    if (!body.diagramId) {
+        return validationError('Field "diagramId" is required for message creation', reqInfo, body)
+    }
+
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const diagram = findById(body.diagramId)
+    if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+        return validationError('diagramId must refer to a UMLSequenceDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+    }
+
+    const options = {
+        id: msgType,
+        parent: interaction,
+        diagram: diagram,
+        modelInitializer: function (m) {
+            m.name = body.name || ''
+            if (body.messageSort !== undefined) {
+                m.messageSort = body.messageSort
+            }
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    }
+
+    // Set up source/target based on messageType
+    if (msgType === 'UMLFoundMessage') {
+        // FoundMessage: auto-created endpoint as source, target lifeline required
+        const targetLifeline = findById(body.target)
+        if (!targetLifeline || !(targetLifeline instanceof type.UMLLifeline)) {
+            return validationError('target must refer to a UMLLifeline. Not found or wrong type: ' + body.target, reqInfo, body)
+        }
+        const headView = findViewOnDiagram(diagram, targetLifeline._id)
+        if (!headView) {
+            return validationError('target lifeline "' + targetLifeline.name + '" does not have a view on diagram "' + diagram.name + '"', reqInfo, body)
+        }
+        options.headModel = targetLifeline
+        options.headView = headView
+        // x1,y1 = endpoint position; x2,y2 = head position
+        if (body.x !== undefined) { options.x1 = body.x }
+        if (body.y !== undefined) {
+            options.y1 = body.y
+            options.y2 = body.y
+        }
+    } else if (msgType === 'UMLLostMessage') {
+        // LostMessage: source lifeline required, auto-created endpoint as target
+        const sourceLifeline = findById(body.source)
+        if (!sourceLifeline || !(sourceLifeline instanceof type.UMLLifeline)) {
+            return validationError('source must refer to a UMLLifeline. Not found or wrong type: ' + body.source, reqInfo, body)
+        }
+        const tailView = findViewOnDiagram(diagram, sourceLifeline._id)
+        if (!tailView) {
+            return validationError('source lifeline "' + sourceLifeline.name + '" does not have a view on diagram "' + diagram.name + '"', reqInfo, body)
+        }
+        options.tailModel = sourceLifeline
+        options.tailView = tailView
+        // x2,y2 = endpoint position
+        if (body.x !== undefined) { options.x2 = body.x }
+        if (body.y !== undefined) {
+            options.y1 = body.y
+            options.y2 = body.y
+        }
+    } else {
+        // Regular UMLMessage: both source and target required
+        const sourceLifeline = findById(body.source)
+        if (!sourceLifeline || !(sourceLifeline instanceof type.UMLLifeline)) {
+            return validationError('source must refer to a UMLLifeline. Not found or wrong type: ' + body.source, reqInfo, body)
+        }
+        const targetLifeline = findById(body.target)
+        if (!targetLifeline || !(targetLifeline instanceof type.UMLLifeline)) {
+            return validationError('target must refer to a UMLLifeline. Not found or wrong type: ' + body.target, reqInfo, body)
+        }
+        const tailView = findViewOnDiagram(diagram, sourceLifeline._id)
+        const headView = findViewOnDiagram(diagram, targetLifeline._id)
+        if (!tailView) {
+            return validationError('source lifeline "' + sourceLifeline.name + '" does not have a view on diagram "' + diagram.name + '". Add the lifeline to the diagram first.', reqInfo, body)
+        }
+        if (!headView) {
+            return validationError('target lifeline "' + targetLifeline.name + '" does not have a view on diagram "' + diagram.name + '". Add the lifeline to the diagram first.', reqInfo, body)
+        }
+        options.tailModel = sourceLifeline
+        options.headModel = targetLifeline
+        options.tailView = tailView
+        options.headView = headView
+        if (body.y !== undefined) {
+            options.y1 = body.y
+            options.y2 = body.y
+        }
+    }
+
+    const view = app.factory.createModelAndView(options)
+    if (!view || !view.model) {
+        return { success: false, error: 'Failed to create message. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+    const msg = view.model
+
+    // Resize activation bar if activationHeight is specified
+    if (body.activationHeight !== undefined && view.activation) {
+        app.engine.setProperty(view.activation, 'height', body.activationHeight)
+    }
+
+    autoExpandFrame(diagram)
+    return {
+        success: true,
+        message: 'Created ' + msgType + ' "' + (msg.name || msg._id) + '" with view on diagram "' + diagram.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeMessage(msg)
+    }
+}
+
+function getMessage(id, reqInfo) {
+    const msg = findById(id)
+    if (!msg || !(msg instanceof type.UMLMessage)) {
+        return { success: false, error: 'Message not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved message "' + (msg.name || msg._id) + '"',
+        request: reqInfo,
+        data: serializeMessage(msg)
+    }
+}
+
+function updateMessage(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, MESSAGE_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'messageSort', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + MESSAGE_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.messageSort !== undefined && VALID_MESSAGE_SORTS.indexOf(body.messageSort) === -1) {
+        return validationError('Invalid messageSort "' + body.messageSort + '". Allowed values: ' + VALID_MESSAGE_SORTS.join(', '), reqInfo, body)
+    }
+
+    const msg = findById(id)
+    if (!msg || !(msg instanceof type.UMLMessage)) {
+        return { success: false, error: 'Message not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(msg, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.messageSort !== undefined) {
+        app.engine.setProperty(msg, 'messageSort', body.messageSort)
+        updated.push('messageSort')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(msg, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated message "' + (msg.name || msg._id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeMessage(msg)
+    }
+}
+
+function deleteMessage(id, reqInfo) {
+    const msg = findById(id)
+    if (!msg || !(msg instanceof type.UMLMessage)) {
+        return { success: false, error: 'Message not found: ' + id, request: reqInfo }
+    }
+    const name = msg.name || msg._id
+    app.engine.deleteElements([msg], [])
+    return {
+        success: true,
+        message: 'Deleted message "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Combined Fragments ---
+
+function getCombinedFragments(interactionId, reqInfo) {
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: reqInfo }
+    }
+    const fragments = (interaction.fragments || []).filter(function (f) {
+        return f instanceof type.UMLCombinedFragment
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + fragments.length + ' combined fragment(s) from interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: fragments.map(function (f) { return serializeCombinedFragment(f) })
+    }
+}
+
+function createCombinedFragment(interactionId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, COMBINED_FRAGMENT_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'interactionOperator', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'y', 'number'),
+        checkFieldType(body, 'width', 'number'),
+        checkFieldType(body, 'height', 'number'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.interactionOperator !== undefined && VALID_INTERACTION_OPERATORS.indexOf(body.interactionOperator) === -1) {
+        return validationError('Invalid interactionOperator "' + body.interactionOperator + '". Allowed values: ' + VALID_INTERACTION_OPERATORS.join(', '), reqInfo, body)
+    }
+
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.diagramId) {
+        const diagram = findById(body.diagramId)
+        if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+            return validationError('diagramId must refer to a UMLSequenceDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+        }
+        const cfX = body.x !== undefined ? body.x : 50
+        const cfY = body.y !== undefined ? body.y : 100
+        const cfW = body.width !== undefined ? body.width : 350
+        const cfH = body.height !== undefined ? body.height : 200
+        const options = {
+            id: 'UMLCombinedFragment',
+            parent: interaction,
+            diagram: diagram,
+            x1: cfX,
+            y1: cfY,
+            x2: cfX + cfW,
+            y2: cfY + cfH,
+            modelInitializer: function (m) {
+                m.name = body.name || ''
+                if (body.interactionOperator !== undefined) {
+                    m.interactionOperator = body.interactionOperator
+                }
+                if (body.documentation !== undefined) {
+                    m.documentation = body.documentation
+                }
+            }
+        }
+        let view
+        try {
+            view = app.factory.createModelAndView(options)
+        } catch (e) {
+            return { success: false, error: 'Failed to create combined fragment: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        if (!view || !view.model) {
+            return { success: false, error: 'Failed to create combined fragment view on diagram. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created combined fragment "' + (view.model.name || view.model.interactionOperator) + '" with view on diagram "' + diagram.name + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeCombinedFragment(view.model)
+        }
+    }
+
+    const fragment = app.factory.createModel({
+        id: 'UMLCombinedFragment',
+        parent: interaction,
+        field: 'fragments',
+        modelInitializer: function (m) {
+            m.name = body.name || ''
+            if (body.interactionOperator !== undefined) {
+                m.interactionOperator = body.interactionOperator
+            }
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created combined fragment "' + (fragment.name || fragment.interactionOperator) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeCombinedFragment(fragment)
+    }
+}
+
+function getCombinedFragment(id, reqInfo) {
+    const fragment = findById(id)
+    if (!fragment || !(fragment instanceof type.UMLCombinedFragment)) {
+        return { success: false, error: 'Combined fragment not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved combined fragment "' + (fragment.name || fragment.interactionOperator) + '"',
+        request: reqInfo,
+        data: serializeCombinedFragment(fragment)
+    }
+}
+
+function updateCombinedFragment(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, COMBINED_FRAGMENT_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'interactionOperator', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + COMBINED_FRAGMENT_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.interactionOperator !== undefined && VALID_INTERACTION_OPERATORS.indexOf(body.interactionOperator) === -1) {
+        return validationError('Invalid interactionOperator "' + body.interactionOperator + '". Allowed values: ' + VALID_INTERACTION_OPERATORS.join(', '), reqInfo, body)
+    }
+
+    const fragment = findById(id)
+    if (!fragment || !(fragment instanceof type.UMLCombinedFragment)) {
+        return { success: false, error: 'Combined fragment not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(fragment, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.interactionOperator !== undefined) {
+        app.engine.setProperty(fragment, 'interactionOperator', body.interactionOperator)
+        updated.push('interactionOperator')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(fragment, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated combined fragment "' + (fragment.name || fragment.interactionOperator) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeCombinedFragment(fragment)
+    }
+}
+
+function deleteCombinedFragment(id, reqInfo) {
+    const fragment = findById(id)
+    if (!fragment || !(fragment instanceof type.UMLCombinedFragment)) {
+        return { success: false, error: 'Combined fragment not found: ' + id, request: reqInfo }
+    }
+    const name = fragment.name || fragment.interactionOperator
+    // Cascade delete: operands are children and will be deleted with the fragment
+    app.engine.deleteElements([fragment], [])
+    return {
+        success: true,
+        message: 'Deleted combined fragment "' + name + '" (operands cascade deleted)',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Interaction Operands ---
+
+function getOperands(fragmentId, reqInfo) {
+    const fragment = findById(fragmentId)
+    if (!fragment || !(fragment instanceof type.UMLCombinedFragment)) {
+        return { success: false, error: 'Combined fragment not found: ' + fragmentId, request: reqInfo }
+    }
+    const operands = fragment.operands || []
+    return {
+        success: true,
+        message: 'Retrieved ' + operands.length + ' operand(s) from combined fragment "' + (fragment.name || fragment.interactionOperator) + '"',
+        request: reqInfo,
+        data: operands.map(function (op) { return serializeInteractionOperand(op) })
+    }
+}
+
+function createOperand(fragmentId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, OPERAND_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'guard', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const fragment = findById(fragmentId)
+    if (!fragment || !(fragment instanceof type.UMLCombinedFragment)) {
+        return { success: false, error: 'Combined fragment not found: ' + fragmentId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const operand = app.factory.createModel({
+        id: 'UMLInteractionOperand',
+        parent: fragment,
+        field: 'operands',
+        modelInitializer: function (m) {
+            m.name = body.name || ''
+            if (body.guard !== undefined) {
+                m.guard = body.guard
+            }
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Created operand on combined fragment "' + (fragment.name || fragment.interactionOperator) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteractionOperand(operand)
+    }
+}
+
+function getOperand(id, reqInfo) {
+    const operand = findById(id)
+    if (!operand || !(operand instanceof type.UMLInteractionOperand)) {
+        return { success: false, error: 'Operand not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved operand "' + (operand.name || operand.guard || operand._id) + '"',
+        request: reqInfo,
+        data: serializeInteractionOperand(operand)
+    }
+}
+
+function updateOperand(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, OPERAND_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'guard', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + OPERAND_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const operand = findById(id)
+    if (!operand || !(operand instanceof type.UMLInteractionOperand)) {
+        return { success: false, error: 'Operand not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(operand, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.guard !== undefined) {
+        app.engine.setProperty(operand, 'guard', body.guard)
+        updated.push('guard')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(operand, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated operand "' + (operand.name || operand.guard || operand._id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteractionOperand(operand)
+    }
+}
+
+function deleteOperand(id, reqInfo) {
+    const operand = findById(id)
+    if (!operand || !(operand instanceof type.UMLInteractionOperand)) {
+        return { success: false, error: 'Operand not found: ' + id, request: reqInfo }
+    }
+
+    // Check: parent fragment must have at least 2 operands to allow deletion
+    const parent = operand._parent
+    if (parent && parent.operands && parent.operands.length <= 1) {
+        return validationError(
+            'Cannot delete the last operand of combined fragment "' + (parent.name || parent.interactionOperator) + '". A combined fragment must have at least one operand.',
+            reqInfo
+        )
+    }
+
+    const name = operand.name || operand.guard || operand._id
+    app.engine.deleteElements([operand], [])
+    return {
+        success: true,
+        message: 'Deleted operand "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- State Invariants ---
+
+function getStateInvariants(interactionId, reqInfo) {
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: reqInfo }
+    }
+    const stateInvariants = (interaction.fragments || []).filter(function (f) {
+        return f instanceof type.UMLStateInvariant
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + stateInvariants.length + ' state invariant(s) from interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: stateInvariants.map(function (si) { return serializeStateInvariant(si) })
+    }
+}
+
+function createStateInvariant(interactionId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, STATE_INVARIANT_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'covered', 'string'),
+        checkFieldType(body, 'invariant', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'y', 'number'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.diagramId) {
+        const diagram = findById(body.diagramId)
+        if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+            return validationError('diagramId must refer to a UMLSequenceDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+        }
+        if (!body.covered) {
+            return validationError('Field "covered" (lifeline ID) is required when creating a state invariant with a diagram view', reqInfo, body)
+        }
+        const coveredLifeline = findById(body.covered)
+        if (!coveredLifeline || !(coveredLifeline instanceof type.UMLLifeline)) {
+            return validationError('covered must refer to a UMLLifeline. Not found or wrong type: ' + body.covered, reqInfo, body)
+        }
+        const lifelineView = findViewOnDiagram(diagram, coveredLifeline._id)
+        if (!lifelineView) {
+            return validationError('Covered lifeline "' + coveredLifeline.name + '" does not have a view on diagram "' + diagram.name + '".', reqInfo, body)
+        }
+        const siX = body.x !== undefined ? body.x : lifelineView.left
+        const siY = body.y !== undefined ? body.y : 200
+        const options = {
+            id: 'UMLStateInvariant',
+            parent: interaction,
+            diagram: diagram,
+            field: 'fragments',
+            headModel: coveredLifeline,
+            headView: lifelineView,
+            x1: siX,
+            y1: siY,
+            x2: siX + 100,
+            y2: siY + 50,
+            modelInitializer: function (m) {
+                m.name = body.name || ''
+                m.covered = coveredLifeline
+                if (body.invariant !== undefined) {
+                    m.invariant = body.invariant
+                }
+                if (body.documentation !== undefined) {
+                    m.documentation = body.documentation
+                }
+            }
+        }
+        let view
+        try {
+            view = app.factory.createModelAndView(options)
+        } catch (e) {
+            return { success: false, error: 'Failed to create state invariant: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        if (!view || !view.model) {
+            return { success: false, error: 'Failed to create state invariant view on diagram. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created state invariant "' + (view.model.name || view.model._id) + '" with view on diagram',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeStateInvariant(view.model)
+        }
+    }
+
+    const si = app.factory.createModel({
+        id: 'UMLStateInvariant',
+        parent: interaction,
+        field: 'fragments',
+        modelInitializer: function (m) {
+            m.name = body.name || ''
+            if (body.covered) {
+                m.covered = findById(body.covered)
+            }
+            if (body.invariant !== undefined) {
+                m.invariant = body.invariant
+            }
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    if (!si) {
+        return { success: false, error: 'Failed to create state invariant. Try providing diagramId to create with a diagram context.', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    return {
+        success: true,
+        message: 'Created state invariant "' + (si.name || si._id) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeStateInvariant(si)
+    }
+}
+
+function getStateInvariant(id, reqInfo) {
+    const si = findById(id)
+    if (!si || !(si instanceof type.UMLStateInvariant)) {
+        return { success: false, error: 'State invariant not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved state invariant "' + (si.name || si._id) + '"',
+        request: reqInfo,
+        data: serializeStateInvariant(si)
+    }
+}
+
+function updateStateInvariant(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, STATE_INVARIANT_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'covered', 'string'),
+        checkFieldType(body, 'invariant', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + STATE_INVARIANT_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const si = findById(id)
+    if (!si || !(si instanceof type.UMLStateInvariant)) {
+        return { success: false, error: 'State invariant not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.covered !== undefined) {
+        const coveredLifeline = findById(body.covered)
+        if (!coveredLifeline || !(coveredLifeline instanceof type.UMLLifeline)) {
+            return validationError('covered must refer to a UMLLifeline. Not found or wrong type: ' + body.covered, reqInfo, body)
+        }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(si, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.covered !== undefined) {
+        const coveredRef = findById(body.covered)
+        app.engine.setProperty(si, 'covered', coveredRef)
+        updated.push('covered')
+    }
+    if (body.invariant !== undefined) {
+        app.engine.setProperty(si, 'invariant', body.invariant)
+        updated.push('invariant')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(si, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated state invariant "' + (si.name || si._id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeStateInvariant(si)
+    }
+}
+
+function deleteStateInvariant(id, reqInfo) {
+    const si = findById(id)
+    if (!si || !(si instanceof type.UMLStateInvariant)) {
+        return { success: false, error: 'State invariant not found: ' + id, request: reqInfo }
+    }
+    const name = si.name || si._id
+    app.engine.deleteElements([si], [])
+    return {
+        success: true,
+        message: 'Deleted state invariant "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Interaction Uses ---
+
+function getInteractionUses(interactionId, reqInfo) {
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: reqInfo }
+    }
+    const interactionUses = (interaction.fragments || []).filter(function (f) {
+        return f instanceof type.UMLInteractionUse
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + interactionUses.length + ' interaction use(s) from interaction "' + interaction.name + '"',
+        request: reqInfo,
+        data: interactionUses.map(function (iu) { return serializeInteractionUse(iu) })
+    }
+}
+
+function createInteractionUse(interactionId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INTERACTION_USE_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'refersTo', 'string'),
+        checkFieldType(body, 'arguments', 'string'),
+        checkFieldType(body, 'returnValue', 'string'),
+        checkFieldType(body, 'diagramId', 'string'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'y', 'number'),
+        checkFieldType(body, 'width', 'number'),
+        checkFieldType(body, 'height', 'number'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const interaction = findById(interactionId)
+    if (!interaction || !(interaction instanceof type.UMLInteraction)) {
+        return { success: false, error: 'Interaction not found: ' + interactionId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.refersTo) {
+        const refInteraction = findById(body.refersTo)
+        if (!refInteraction || !(refInteraction instanceof type.UMLInteraction)) {
+            return validationError('refersTo must refer to a UMLInteraction. Not found or wrong type: ' + body.refersTo, reqInfo, body)
+        }
+    }
+
+    if (body.diagramId) {
+        const diagram = findById(body.diagramId)
+        if (!diagram || !(diagram instanceof type.UMLSequenceDiagram)) {
+            return validationError('diagramId must refer to a UMLSequenceDiagram. Not found or wrong type: ' + body.diagramId, reqInfo, body)
+        }
+        const iuX = body.x !== undefined ? body.x : 50
+        const iuY = body.y !== undefined ? body.y : 100
+        const iuW = body.width !== undefined ? body.width : 350
+        const iuH = body.height !== undefined ? body.height : 100
+        const options = {
+            id: 'UMLInteractionUse',
+            parent: interaction,
+            diagram: diagram,
+            x1: iuX,
+            y1: iuY,
+            x2: iuX + iuW,
+            y2: iuY + iuH,
+            modelInitializer: function (m) {
+                m.name = body.name || ''
+                if (body.refersTo) {
+                    m.refersTo = findById(body.refersTo)
+                }
+                if (body.arguments !== undefined) {
+                    m.arguments = body.arguments
+                }
+                if (body.returnValue !== undefined) {
+                    m.returnValue = body.returnValue
+                }
+                if (body.documentation !== undefined) {
+                    m.documentation = body.documentation
+                }
+            }
+        }
+        let view
+        try {
+            view = app.factory.createModelAndView(options)
+        } catch (e) {
+            return { success: false, error: 'Failed to create interaction use: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        if (!view || !view.model) {
+            return { success: false, error: 'Failed to create interaction use view on diagram. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created interaction use "' + (view.model.name || view.model._id) + '" with view on diagram',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeInteractionUse(view.model)
+        }
+    }
+
+    const iu = app.factory.createModel({
+        id: 'UMLInteractionUse',
+        parent: interaction,
+        field: 'fragments',
+        modelInitializer: function (m) {
+            m.name = body.name || ''
+            if (body.refersTo) {
+                m.refersTo = findById(body.refersTo)
+            }
+            if (body.arguments !== undefined) {
+                m.arguments = body.arguments
+            }
+            if (body.returnValue !== undefined) {
+                m.returnValue = body.returnValue
+            }
+            if (body.documentation !== undefined) {
+                m.documentation = body.documentation
+            }
+        }
+    })
+
+    if (!iu) {
+        return { success: false, error: 'Failed to create interaction use. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    return {
+        success: true,
+        message: 'Created interaction use "' + (iu.name || iu._id) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteractionUse(iu)
+    }
+}
+
+function getInteractionUse(id, reqInfo) {
+    const iu = findById(id)
+    if (!iu || !(iu instanceof type.UMLInteractionUse)) {
+        return { success: false, error: 'Interaction use not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved interaction use "' + (iu.name || iu._id) + '"',
+        request: reqInfo,
+        data: serializeInteractionUse(iu)
+    }
+}
+
+function updateInteractionUse(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, INTERACTION_USE_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'refersTo', 'string'),
+        checkFieldType(body, 'arguments', 'string'),
+        checkFieldType(body, 'returnValue', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + INTERACTION_USE_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const iu = findById(id)
+    if (!iu || !(iu instanceof type.UMLInteractionUse)) {
+        return { success: false, error: 'Interaction use not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.refersTo !== undefined) {
+        const refInteraction = findById(body.refersTo)
+        if (!refInteraction || !(refInteraction instanceof type.UMLInteraction)) {
+            return validationError('refersTo must refer to a UMLInteraction. Not found or wrong type: ' + body.refersTo, reqInfo, body)
+        }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(iu, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.refersTo !== undefined) {
+        const refTarget = findById(body.refersTo)
+        app.engine.setProperty(iu, 'refersTo', refTarget)
+        updated.push('refersTo')
+    }
+    if (body.arguments !== undefined) {
+        app.engine.setProperty(iu, 'arguments', body.arguments)
+        updated.push('arguments')
+    }
+    if (body.returnValue !== undefined) {
+        app.engine.setProperty(iu, 'returnValue', body.returnValue)
+        updated.push('returnValue')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(iu, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated interaction use "' + (iu.name || iu._id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeInteractionUse(iu)
+    }
+}
+
+function deleteInteractionUse(id, reqInfo) {
+    const iu = findById(id)
+    if (!iu || !(iu instanceof type.UMLInteractionUse)) {
+        return { success: false, error: 'Interaction use not found: ' + id, request: reqInfo }
+    }
+    const name = iu.name || iu._id
+    app.engine.deleteElements([iu], [])
+    return {
+        success: true,
+        message: 'Deleted interaction use "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// --- Generic Element ---
+
+// ============================================================
+// Generic / Cross-diagram Handlers
+// ============================================================
+
+// --- All Diagrams ---
+
+function getAllDiagrams(query, reqInfo) {
+    const allowedParams = ['type']
+    const unknownParams = Object.keys(query).filter(function (k) {
+        return allowedParams.indexOf(k) === -1
+    })
+    if (unknownParams.length > 0) {
+        return validationError('Unknown query parameter(s): ' + unknownParams.join(', ') + '. Allowed: ' + allowedParams.join(', '), reqInfo)
+    }
+
+    let diagrams = app.repository.select('@Diagram')
+
+    if (query.type) {
+        diagrams = diagrams.filter(function (d) {
+            return d.constructor.name === query.type
+        })
+    }
+
+    return {
+        success: true,
+        message: 'Retrieved ' + diagrams.length + ' diagram(s)',
+        request: reqInfo,
+        data: diagrams.map(function (d) { return serializeGenericDiagram(d) })
+    }
+}
+
+// --- Diagram Image Export ---
+
+function diagramFileName(diagram, format) {
+    return (diagram.name || diagram._id).replace(/[/\\:*?"<>|]/g, '_') + '.' + format
+}
+
+function exportDiagramImage(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, EXPORT_ALLOWED_FIELDS),
+        checkFieldType(body, 'format', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const format = (body.format || 'png').toLowerCase()
+    if (VALID_EXPORT_FORMATS.indexOf(format) === -1) {
+        return validationError('Invalid format "' + body.format + '". Allowed: ' + VALID_EXPORT_FORMATS.join(', '), reqInfo, body)
+    }
+
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
+    // The bridge retrieves PNG bytes from the native API using the resolved ID.
+    return {
+        success: true,
+        message: 'Exported diagram "' + (diagram.name || id) + '" as ' + format,
+        request: reqInfoWithBody,
+        data: { format, file: { diagramId: diagram._id, path: diagramFileName(diagram, format) } }
+    }
+}
+
+// --- Notes ---
+
+function getDiagramNotes(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const notes = diagram.ownedViews.filter(function (v) {
+        return v.constructor.name === 'UMLNoteView'
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + notes.length + ' note(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: notes.map(function (v) { return serializeNoteView(v) })
+    }
+}
+
+function createNote(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, NOTE_ALLOWED_FIELDS),
+        checkFieldType(body, 'text', 'string'),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    try {
+        const view = app.factory.createModelAndView({
+            id: 'Note',
+            diagram: diagram,
+            x1: body.x1 !== undefined ? body.x1 : 100,
+            y1: body.y1 !== undefined ? body.y1 : 100,
+            x2: body.x2 !== undefined ? body.x2 : 250,
+            y2: body.y2 !== undefined ? body.y2 : 180
+        })
+
+        if (!view) {
+            return { success: false, error: 'Failed to create note. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        if (body.text !== undefined) {
+            app.engine.setProperty(view, 'text', body.text)
+        }
+
+        // Auto-expand frame to contain newly created note
+        autoExpandFrame(diagram)
+
+        return {
+            success: true,
+            message: 'Created note on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeNoteView(view)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create note: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function getNote(id, reqInfo) {
+    const view = findById(id)
+    if (!view || view.constructor.name !== 'UMLNoteView') {
+        return { success: false, error: 'Note not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved note',
+        request: reqInfo,
+        data: serializeNoteView(view)
+    }
+}
+
+function updateNote(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, NOTE_UPDATE_FIELDS),
+        checkFieldType(body, 'text', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + NOTE_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const view = findById(id)
+    if (!view || view.constructor.name !== 'UMLNoteView') {
+        return { success: false, error: 'Note not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.text !== undefined) {
+        app.engine.setProperty(view, 'text', body.text)
+        updated.push('text')
+    }
+
+    return {
+        success: true,
+        message: 'Updated note (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeNoteView(view)
+    }
+}
+
+function deleteNote(id, reqInfo) {
+    const view = findById(id)
+    if (!view || view.constructor.name !== 'UMLNoteView') {
+        return { success: false, error: 'Note not found: ' + id, request: reqInfo }
+    }
+    app.engine.deleteElements([], [view])
+    return {
+        success: true,
+        message: 'Deleted note',
+        request: reqInfo,
+        data: { deleted: id }
+    }
+}
+
+// --- Note Links ---
+
+function getDiagramNoteLinks(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const links = diagram.ownedViews.filter(function (v) {
+        return v.constructor.name === 'UMLNoteLinkView'
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + links.length + ' note link(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: links.map(function (v) { return serializeNoteLinkView(v) })
+    }
+}
+
+function createNoteLink(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, NOTE_LINK_ALLOWED_FIELDS),
+        checkFieldType(body, 'noteId', 'string'),
+        checkFieldType(body, 'targetId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.noteId) {
+        return validationError('Field "noteId" is required', reqInfo, body)
+    }
+    if (!body.targetId) {
+        return validationError('Field "targetId" is required', reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const noteView = findViewOnDiagramByAnyId(diagram, body.noteId)
+    if (!noteView || noteView.constructor.name !== 'UMLNoteView') {
+        return validationError('noteId must refer to a UMLNoteView on this diagram. Not found: ' + body.noteId, reqInfo, body)
+    }
+
+    const targetView = findViewOnDiagramByAnyId(diagram, body.targetId)
+    if (!targetView) {
+        return validationError('targetId must refer to a view on this diagram. Not found: ' + body.targetId, reqInfo, body)
+    }
+
+    let view
+    try {
+        view = app.factory.createModelAndView({
+            id: 'NoteLink',
+            diagram: diagram,
+            tailView: noteView,
+            headView: targetView
+        })
+    } catch (e) {
+        return { success: false, error: 'Failed to create note link: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+    }
+    if (!view) {
+        return { success: false, error: 'Failed to create note link. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    return {
+        success: true,
+        message: 'Created note link on diagram "' + (diagram.name || diagramId) + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeNoteLinkView(view)
+    }
+}
+
+function deleteNoteLink(id, reqInfo) {
+    const view = findById(id)
+    if (!view || view.constructor.name !== 'UMLNoteLinkView') {
+        return { success: false, error: 'Note link not found: ' + id, request: reqInfo }
+    }
+    app.engine.deleteElements([], [view])
+    return {
+        success: true,
+        message: 'Deleted note link',
+        request: reqInfo,
+        data: { deleted: id }
+    }
+}
+
+// --- Free Lines ---
+
+function getDiagramFreeLines(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const lines = diagram.ownedViews.filter(function (v) {
+        return v.constructor.name === 'FreelineEdgeView'
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + lines.length + ' free line(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: lines.map(function (v) { return serializeFreeLineView(v) })
+    }
+}
+
+function createFreeLine(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, FREE_LINE_ALLOWED_FIELDS),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    try {
+        const view = app.factory.createModelAndView({
+            id: 'FreeLine',
+            diagram: diagram,
+            x1: body.x1 !== undefined ? body.x1 : 100,
+            y1: body.y1 !== undefined ? body.y1 : 100,
+            x2: body.x2 !== undefined ? body.x2 : 300,
+            y2: body.y2 !== undefined ? body.y2 : 200
+        })
+
+        if (!view) {
+            return { success: false, error: 'Failed to create free line. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        // Auto-expand frame to contain newly created free line
+        autoExpandFrame(diagram)
+
+        return {
+            success: true,
+            message: 'Created free line on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeFreeLineView(view)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create free line: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function deleteFreeLine(id, reqInfo) {
+    const view = findById(id)
+    if (!view || view.constructor.name !== 'FreelineEdgeView') {
+        return { success: false, error: 'Free line not found: ' + id, request: reqInfo }
+    }
+    app.engine.deleteElements([], [view])
+    return {
+        success: true,
+        message: 'Deleted free line',
+        request: reqInfo,
+        data: { deleted: id }
+    }
+}
+
+// --- Shapes (view-only elements) ---
+
+// Geometric shapes have no text field in v8. Keep the label as a child view
+// so it is saved, copied and removed together with its shape.
+function shapeLabel(view) {
+    if (view.text !== undefined) return view
+    return (view.subViews || []).find(v => v instanceof type.UMLTextView)
+}
+
+function setShapeText(view, text) {
+    const label = shapeLabel(view)
+    if (label) {
+        app.engine.setProperty(label, 'text', text)
+        return
+    }
+    const child = new type.UMLTextView()
+    child._parent = view
+    child.text = text
+    for (const field of ['left', 'top', 'width', 'height']) child[field] = view[field]
+    const op = app.repository.getOperationBuilder()
+    op.begin('Add shape label')
+    op.insert(child)
+    op.fieldInsert(view, 'subViews', child)
+    op.end()
+    app.repository.doOperation(op.getOperation())
+}
+
+function serializeShapeView(view) {
+    if (!view) {
+        return null
+    }
+    const result = {
+        _id: view._id,
+        _type: view.constructor.name,
+        shapeType: SHAPE_VIEW_TYPE_MAP[view.constructor.name] || view.constructor.name,
+        left: view.left !== undefined ? view.left : 0,
+        top: view.top !== undefined ? view.top : 0,
+        width: view.width !== undefined ? view.width : 0,
+        height: view.height !== undefined ? view.height : 0
+    }
+    const label = shapeLabel(view)
+    if (label) result.text = label.text
+    if (view.model && view.model.url !== undefined) {
+        result.url = view.model.url
+    }
+    if (view.model && view.model.imageFile !== undefined) {
+        result.imageFile = view.model.imageFile
+    }
+    return result
+}
+
+function getDiagramShapes(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const shapes = diagram.ownedViews.filter(function (v) {
+        return SHAPE_VIEW_TYPES.indexOf(v.constructor.name) !== -1
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + shapes.length + ' shape(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: shapes.map(function (v) { return serializeShapeView(v) })
+    }
+}
+
+function createShape(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SHAPE_CREATE_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'text', 'string'),
+        checkFieldType(body, 'url', 'string'),
+        checkFieldType(body, 'imageFile', 'string'),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required', reqInfo, body)
+    }
+
+    if (ALLOWED_SHAPE_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid shape type "' + body.type + '". Allowed: ' + ALLOWED_SHAPE_TYPES.join(', '), reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    try {
+        const view = app.factory.createModelAndView({
+            id: body.type,
+            diagram: diagram,
+            x1: body.x1 !== undefined ? body.x1 : 100,
+            y1: body.y1 !== undefined ? body.y1 : 100,
+            x2: body.x2 !== undefined ? body.x2 : 200,
+            y2: body.y2 !== undefined ? body.y2 : 150
+        })
+
+        if (body.text !== undefined) {
+            setShapeText(view, body.text)
+        }
+        if (body.url !== undefined && view.model) {
+            app.engine.setProperty(view.model, 'url', body.url)
+        }
+        if (body.imageFile !== undefined && view.model) {
+            app.engine.setProperty(view.model, 'imageFile', body.imageFile)
+        }
+
+        // Auto-expand frame to contain newly created shape
+        autoExpandFrame(diagram)
+
+        return {
+            success: true,
+            message: 'Created shape "' + body.type + '" on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeShapeView(view)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create shape: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function getShape(id, reqInfo) {
+    const view = findById(id)
+    if (!view || SHAPE_VIEW_TYPES.indexOf(view.constructor.name) === -1) {
+        return { success: false, error: 'Shape not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved shape',
+        request: reqInfo,
+        data: serializeShapeView(view)
+    }
+}
+
+function updateShape(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, SHAPE_UPDATE_FIELDS),
+        checkFieldType(body, 'text', 'string'),
+        checkFieldType(body, 'url', 'string'),
+        checkFieldType(body, 'imageFile', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + SHAPE_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const view = findById(id)
+    if (!view || SHAPE_VIEW_TYPES.indexOf(view.constructor.name) === -1) {
+        return { success: false, error: 'Shape not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.text !== undefined) {
+        setShapeText(view, body.text)
+        updated.push('text')
+    }
+    if (body.url !== undefined && view.model) {
+        app.engine.setProperty(view.model, 'url', body.url)
+        updated.push('url')
+    }
+    if (body.imageFile !== undefined && view.model) {
+        app.engine.setProperty(view.model, 'imageFile', body.imageFile)
+        updated.push('imageFile')
+    }
+
+    return {
+        success: true,
+        message: 'Updated shape (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeShapeView(view)
+    }
+}
+
+function deleteShape(id, reqInfo) {
+    const view = findById(id)
+    if (!view || SHAPE_VIEW_TYPES.indexOf(view.constructor.name) === -1) {
+        return { success: false, error: 'Shape not found: ' + id, request: reqInfo }
+    }
+    app.engine.deleteElements([], [view])
+    return {
+        success: true,
+        message: 'Deleted shape',
+        request: reqInfo,
+        data: { deleted: id }
+    }
+}
+
+// --- Views (Move/Resize) ---
+
+function getDiagramViews(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const views = diagram.ownedViews
+    return {
+        success: true,
+        message: 'Retrieved ' + views.length + ' view(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: views.map(function (v) { return serializeViewInfo(v) })
+    }
+}
+
+function updateView(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, VIEW_UPDATE_FIELDS),
+        checkFieldType(body, 'left', 'number'),
+        checkFieldType(body, 'top', 'number'),
+        checkFieldType(body, 'width', 'number'),
+        checkFieldType(body, 'height', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + VIEW_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const view = findById(id)
+    if (!view) {
+        return { success: false, error: 'View not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.left !== undefined) {
+        app.engine.setProperty(view, 'left', body.left)
+        updated.push('left')
+    }
+    if (body.top !== undefined) {
+        app.engine.setProperty(view, 'top', body.top)
+        updated.push('top')
+    }
+    if (body.width !== undefined) {
+        app.engine.setProperty(view, 'width', body.width)
+        updated.push('width')
+    }
+    if (body.height !== undefined) {
+        app.engine.setProperty(view, 'height', body.height)
+        updated.push('height')
+    }
+
+    // Re-route connected edges when node position or size changes
+    if (body.left !== undefined || body.top !== undefined || body.width !== undefined || body.height !== undefined) {
+        try {
+            const connectedEdges = app.repository.getEdgeViewsOf(view)
+            if (connectedEdges && connectedEdges.length > 0) {
+                for (let i = 0; i < connectedEdges.length; i++) {
+                    clearEdgeWaypoints(connectedEdges[i])
+                }
+            }
+        } catch (e) {
+            // Edge re-routing is best-effort; don't fail the view update
+        }
+    }
+
+    return {
+        success: true,
+        message: 'Updated view (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeViewInfo(view)
+    }
+}
+
+// --- Generic Element Update/Delete ---
+
+function updateGenericElement(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERIC_ELEMENT_UPDATE_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'documentation', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + GENERIC_ELEMENT_UPDATE_FIELDS.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const elem = findById(id)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+    if (body.name !== undefined) {
+        app.engine.setProperty(elem, 'name', body.name)
+        updated.push('name')
+    }
+    if (body.documentation !== undefined) {
+        app.engine.setProperty(elem, 'documentation', body.documentation)
+        updated.push('documentation')
+    }
+
+    return {
+        success: true,
+        message: 'Updated element "' + (elem.name || id) + '" (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeElement(elem)
+    }
+}
+
+function deleteGenericElement(id, reqInfo) {
+    const elem = findById(id)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + id, request: reqInfo }
+    }
+
+    // Delegate to type-specific delete functions that have referential integrity checks
+    if (elem instanceof type.ERDEntity) {
+        return deleteEntity(id, reqInfo)
+    }
+    if (elem instanceof type.ERDColumn) {
+        return deleteColumn(id, reqInfo)
+    }
+    if (elem instanceof type.ERDDataModel) {
+        return deleteDataModel(id, reqInfo)
+    }
+    if (elem instanceof type.ERDRelationship) {
+        return deleteRelationship(id, reqInfo)
+    }
+    if (elem instanceof type.UMLInteraction) {
+        return deleteInteraction(id, reqInfo)
+    }
+    if (elem instanceof type.UMLLifeline) {
+        return deleteLifeline(id, reqInfo)
+    }
+    if (elem instanceof type.UMLMessage) {
+        return deleteMessage(id, reqInfo)
+    }
+    if (elem instanceof type.UMLCombinedFragment) {
+        return deleteCombinedFragment(id, reqInfo)
+    }
+    if (elem instanceof type.UMLInteractionOperand) {
+        return deleteOperand(id, reqInfo)
+    }
+    if (elem instanceof type.UMLStateInvariant) {
+        return deleteStateInvariant(id, reqInfo)
+    }
+    if (elem instanceof type.UMLInteractionUse) {
+        return deleteInteractionUse(id, reqInfo)
+    }
+    if (elem instanceof type.Tag) {
+        return deleteTag(id, reqInfo)
+    }
+
+    const name = elem.name || id
+
+    // Collect associated views for deletion
+    const views = []
+    if (elem.ownedViews) {
+        // Element is a diagram; include its owned views for deletion
+        elem.ownedViews.forEach(function (v) {
+            views.push(v)
+        })
+    } else {
+        // Find views that reference this element across all diagrams
+        const allDiagrams = app.repository.select('@Diagram')
+        allDiagrams.forEach(function (d) {
+            if (d.ownedViews) {
+                d.ownedViews.forEach(function (v) {
+                    if (v.model && v.model._id === id) {
+                        views.push(v)
+                    }
+                })
+            }
+        })
+    }
+
+    app.engine.deleteElements([elem], views)
+    return {
+        success: true,
+        message: 'Deleted element "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+// ============================================================
+// Element Lookup (generic)
+// ============================================================
+
+function getElement(id, reqInfo) {
+    const elem = findById(id)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + id, request: reqInfo }
+    }
+    let data
+    if (elem instanceof type.ERDEntity) {
+        data = serializeEntity(elem)
+    } else if (elem instanceof type.ERDColumn) {
+        data = serializeColumn(elem)
+    } else if (elem instanceof type.ERDDiagram) {
+        data = serializeDiagram(elem)
+    } else if (elem instanceof type.ERDRelationship) {
+        data = serializeRelationship(elem)
+    } else if (elem instanceof type.Tag) {
+        data = serializeTag(elem)
+    } else if (elem instanceof type.UMLInteraction) {
+        data = serializeInteraction(elem)
+    } else if (elem instanceof type.UMLSequenceDiagram) {
+        data = serializeSeqDiagram(elem)
+    } else if (elem instanceof type.UMLLifeline) {
+        data = serializeLifeline(elem)
+    } else if (elem instanceof type.UMLMessage) {
+        data = serializeMessage(elem)
+    } else if (elem instanceof type.UMLCombinedFragment) {
+        data = serializeCombinedFragment(elem)
+    } else if (elem instanceof type.UMLInteractionOperand) {
+        data = serializeInteractionOperand(elem)
+    } else if (elem instanceof type.UMLStateInvariant) {
+        data = serializeStateInvariant(elem)
+    } else if (elem instanceof type.UMLInteractionUse) {
+        data = serializeInteractionUse(elem)
+    } else {
+        data = serializeElement(elem)
+    }
+
+    return {
+        success: true,
+        message: 'Retrieved element "' + (elem.name || id) + '" (type: ' + elem.constructor.name + ')',
+        request: reqInfo,
+        data: data
+    }
+}
+
+// --- DDL Generation ---
+
+const DDL_GENERATE_ALLOWED_FIELDS = ['fileName', 'dataModelId']
+
+function generatePostgresqlDDL(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, DDL_GENERATE_ALLOWED_FIELDS),
+        checkFieldType(body, 'fileName', 'string'),
+        checkFieldType(body, 'dataModelId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    // The file name selects the output mode (*_create.sql / *_drop.sql). No file is written here.
+    const fileName = body.fileName || 'schema.sql'
+    if (!fileTransfer.isFileName(fileName)) {
+        return validationError('Field "fileName" must be a plain file name without directories', reqInfo, body)
+    }
+
+    // Validate dataModelId if provided
+    if (body.dataModelId) {
+        const dm = findById(body.dataModelId)
+        if (!dm || !(dm instanceof type.ERDDataModel)) {
+            return validationError('dataModelId must refer to an ERDDataModel. Not found or wrong type: ' + body.dataModelId, reqInfo, body)
+        }
+    }
+
+    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
+
+    try {
+        const ddl = ddlGenerator.generate(fileName, body.dataModelId || null)
+
+        return {
+            success: true,
+            message: 'DDL generated',
+            request: reqInfoWithBody,
+            data: {
+                file: fileTransfer.textEntry(fileName, ddl)
+            }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to generate DDL: ' + (e.message || String(e)),
+            request: reqInfoWithBody
+        }
+    }
+}
+
+// ============================================================
+// Generic Diagram API
+// ============================================================
+
+function createGenericDiagram(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERIC_DIAGRAM_CREATE_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'parentId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required', reqInfo, body)
+    }
+
+    if (ALLOWED_DIAGRAM_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid diagram type "' + body.type + '". Allowed: ' + ALLOWED_DIAGRAM_TYPES.join(', '), reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    let parent
+    if (body.parentId) {
+        parent = findById(body.parentId)
+        if (!parent) {
+            return validationError('Parent not found: ' + body.parentId, reqInfo, body)
+        }
+    } else {
+        parent = app.project.getProject()
+        if (!parent) {
+            return validationError('No project found. Open a project first.', reqInfo, body)
+        }
+    }
+
+    try {
+        const diagram = app.factory.createDiagram({
+            id: body.type,
+            parent: parent,
+            diagramInitializer: function (d) {
+                if (body.name) {
+                    d.name = body.name
+                }
+            }
+        })
+
+        if (!diagram) {
+            return { success: false, error: 'Failed to create diagram. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        return {
+            success: true,
+            message: 'Created diagram "' + diagram.name + '" (' + body.type + ')',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeGenericDiagramDetail(diagram)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create diagram: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function getGenericDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: reqInfo }
+    }
+    return {
+        success: true,
+        message: 'Retrieved diagram "' + (diagram.name || id) + '"',
+        request: reqInfo,
+        data: serializeGenericDiagramDetail(diagram)
+    }
+}
+
+function updateGenericDiagram(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, ['name']),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: name', reqInfo, body)
+    }
+
+    if (body.name !== undefined) {
+        const nameErr = checkNonEmptyString(body, 'name')
+        if (nameErr) {
+            return validationError(nameErr, reqInfo, body)
+        }
+    }
+
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (body.name !== undefined) {
+        app.engine.setProperty(diagram, 'name', body.name)
+    }
+
+    return {
+        success: true,
+        message: 'Updated diagram "' + diagram.name + '"',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeGenericDiagramDetail(diagram)
+    }
+}
+
+// Auto-created container types that should be cleaned up when empty
+const AUTO_CONTAINER_TYPES = [
+    'UMLModel', 'UMLStateMachine', 'UMLActivity',
+    'UMLInteraction', 'UMLCollaboration',
+    'FCFlowchart', 'DFDDataFlowModel',
+    'BPMNProcess', 'BPMNCollaboration',
+    'C4Model',
+    'SysMLRequirement', 'SysMLBlock',
+    'WFWireframe',
+    'MMMindmap',
+    'AWSModel',
+    'AzureModel',
+    'GCPModel'
+]
+
+function isAutoContainer(elem) {
+    return elem && AUTO_CONTAINER_TYPES.indexOf(elem.constructor.name) !== -1
+}
+
+function deleteGenericDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: reqInfo }
+    }
+    const name = diagram.name
+    const parent = diagram._parent
+    const viewsToDelete = diagram.ownedViews.slice()
+    const modelsToDelete = [diagram]
+    const modelIdSet = {}
+    modelIdSet[diagram._id] = true
+
+    // Collect model objects referenced by views on this diagram
+    // Only delete if the model has no views on other diagrams
+    viewsToDelete.forEach(function (view) {
+        if (view.model && view.model._id && !modelIdSet[view.model._id]) {
+            const viewsOfModel = app.repository.getViewsOf(view.model) || []
+            const viewsOnOtherDiagrams = viewsOfModel.filter(function (v) {
+                return v._parent && v._parent._id !== diagram._id
+            })
+            if (viewsOnOtherDiagrams.length === 0) {
+                modelIdSet[view.model._id] = true
+                modelsToDelete.push(view.model)
+            }
+        }
+    })
+
+    // If parent is an auto-created container, collect the container chain for deletion
+    // Only delete containers that have no other children besides what we're already deleting
+    if (parent && parent._parent && isAutoContainer(parent)) {
+        let container = parent
+        while (container && container._parent && isAutoContainer(container)) {
+            if (!modelIdSet[container._id]) {
+                const otherChildren = (container.ownedElements || []).filter(function (child) {
+                    return !modelIdSet[child._id]
+                })
+                if (otherChildren.length === 0) {
+                    modelIdSet[container._id] = true
+                    modelsToDelete.push(container)
+                } else {
+                    break
+                }
+            }
+            container = container._parent
+        }
+    }
+
+    app.engine.deleteElements(modelsToDelete, viewsToDelete)
+
+    return {
+        success: true,
+        message: 'Deleted diagram "' + name + '"',
+        request: reqInfo,
+        data: { deleted: id, name: name }
+    }
+}
+
+function serializeGenericDiagramDetail(diagram) {
+    if (!diagram) {
+        return null
+    }
+    return {
+        _id: diagram._id,
+        _type: diagram.constructor.name,
+        name: diagram.name || '',
+        _parentId: diagram._parent ? diagram._parent._id : null,
+        ownedViewsCount: diagram.ownedViews ? diagram.ownedViews.length : 0
+    }
+}
+
+function getDiagramElements(diagramId, reqInfo) {
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: reqInfo }
+    }
+    const elements = diagram.ownedViews.map(function (view) {
+        const result = {
+            _id: view._id,
+            _type: view.constructor.name
+        }
+        if (view.model) {
+            result.modelId = view.model._id
+            result.modelType = view.model.constructor.name
+            result.name = view.model.name || ''
+        }
+        if (view.left !== undefined) {
+            result.left = view.left
+        }
+        if (view.top !== undefined) {
+            result.top = view.top
+        }
+        if (view.width !== undefined) {
+            result.width = view.width
+        }
+        if (view.height !== undefined) {
+            result.height = view.height
+        }
+        return result
+    })
+    return {
+        success: true,
+        message: 'Retrieved ' + elements.length + ' element(s) from diagram "' + (diagram.name || diagramId) + '"',
+        request: reqInfo,
+        data: elements
+    }
+}
+
+function createDiagramElement(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERIC_ELEMENT_CREATE_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number'),
+        checkFieldType(body, 'pseudostateKind', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required', reqInfo, body)
+    }
+
+    if (ALLOWED_NODE_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid element type "' + body.type + '". Allowed: ' + ALLOWED_NODE_TYPES.join(', '), reqInfo, body)
+    }
+
+    if (body.pseudostateKind !== undefined && VALID_PSEUDOSTATE_KINDS.indexOf(body.pseudostateKind) === -1) {
+        return validationError('Invalid pseudostateKind "' + body.pseudostateKind + '". Allowed: ' + VALID_PSEUDOSTATE_KINDS.join(', '), reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    // Determine parent model based on diagram type
+    let parent = diagram._parent
+    if (!parent) {
+        return validationError('Diagram has no parent model', Object.assign({}, reqInfo, { body: body }))
+    }
+
+    // Some factory functions (e.g. SysMLConstraintParameter's parameterFn) expect
+    // the diagram itself as parent, not diagram._parent.
+    if (DIAGRAM_AS_PARENT_TYPES.indexOf(body.type) !== -1) {
+        parent = diagram
+    }
+
+    const x1 = body.x1 !== undefined ? body.x1 : 100
+    const y1 = body.y1 !== undefined ? body.y1 : 100
+    const x2 = body.x2 !== undefined ? body.x2 : 200
+    const y2 = body.y2 !== undefined ? body.y2 : 180
+
+    // Build factory options
+    const factoryOpts = {
+        id: body.type,
+        parent: parent,
+        diagram: diagram,
+        x1: x1,
+        y1: y1,
+        x2: x2,
+        y2: y2
+    }
+
+    // attachToViewId: used for elements that require a tailView (e.g., UMLTimeTick, UMLTimeConstraint)
+    if (body.attachToViewId) {
+        const attachView = app.repository.get(body.attachToViewId)
+        if (!attachView) {
+            return validationError('attachToViewId not found: ' + body.attachToViewId, reqInfo, body)
+        }
+        factoryOpts.tailView = attachView
+        if (attachView.model) {
+            factoryOpts.tailModel = attachView.model
+            // Frame views (UMLFrameView, UMLTimingFrameView, etc.) have model pointing
+            // to the diagram itself. The parent should be diagram._parent (the owning
+            // Interaction/Block/etc.), not the diagram.
+            if (attachView.model === diagram && diagram._parent) {
+                factoryOpts.parent = diagram._parent
+            } else {
+                factoryOpts.parent = attachView.model
+            }
+        }
+    }
+
+    // Auto-attach to timing frame when creating elements on a UMLTimingDiagram
+    // without an explicit attachToViewId.
+    if (!body.attachToViewId && diagram.constructor.name === 'UMLTimingDiagram') {
+        const frameView = diagram.ownedViews.filter(function (v) {
+            return v.constructor.name === 'UMLTimingFrameView'
+        })[0]
+        if (frameView) {
+            factoryOpts.tailView = frameView
+            factoryOpts.tailModel = frameView.model
+            factoryOpts.parent = diagram._parent
+        }
+    }
+
+    // Some factory functions (e.g. UMLTimeSegment) access options.editor.canvas.
+    // Provide the current diagram editor if available.
+    const editor = app.diagrams ? app.diagrams.getEditor() : null
+    if (editor) {
+        factoryOpts.editor = editor
+    }
+
+    try {
+        const view = app.factory.createModelAndView(factoryOpts)
+
+        const model = view.model || view
+
+        if (body.name && model && typeof model._id === 'string') {
+            app.engine.setProperty(model, 'name', body.name)
+        }
+
+        if (body.pseudostateKind && model && model.constructor.name === 'UMLPseudostate') {
+            app.engine.setProperty(model, 'kind', body.pseudostateKind)
+        }
+
+        const data = {
+            _id: view._id,
+            _type: view.constructor.name
+        }
+        if (model && model._id) {
+            data.modelId = model._id
+            data.modelType = model.constructor.name
+            data.name = model.name || ''
+        }
+        if (view.left !== undefined) {
+            data.left = view.left
+        }
+        if (view.top !== undefined) {
+            data.top = view.top
+        }
+        if (view.width !== undefined) {
+            data.width = view.width
+        }
+        if (view.height !== undefined) {
+            data.height = view.height
+        }
+
+        // Auto-expand frame to contain newly created element
+        autoExpandFrame(diagram)
+
+        return {
+            success: true,
+            message: 'Created element "' + (model ? model.name || body.type : body.type) + '" on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: data
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create element: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function createDiagramRelation(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERIC_RELATION_CREATE_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'sourceId', 'string'),
+        checkFieldType(body, 'targetId', 'string'),
+        checkFieldType(body, 'name', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required', reqInfo, body)
+    }
+    if (!body.sourceId) {
+        return validationError('Field "sourceId" is required', reqInfo, body)
+    }
+    if (!body.targetId) {
+        return validationError('Field "targetId" is required', reqInfo, body)
+    }
+
+    if (ALLOWED_RELATION_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid relation type "' + body.type + '". Allowed: ' + ALLOWED_RELATION_TYPES.join(', '), reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const tailView = findViewOnDiagramByAnyId(diagram, body.sourceId)
+    if (!tailView) {
+        return validationError('Source element not found on diagram: ' + body.sourceId, reqInfo, body)
+    }
+
+    const headView = findViewOnDiagramByAnyId(diagram, body.targetId)
+    if (!headView) {
+        return validationError('Target element not found on diagram: ' + body.targetId, reqInfo, body)
+    }
+
+    let parent = diagram._parent
+    if (!parent) {
+        return validationError('Diagram has no parent model', Object.assign({}, reqInfo, { body: body }))
+    }
+
+    try {
+        const options = {
+            id: body.type,
+            parent: parent,
+            diagram: diagram,
+            tailView: tailView,
+            headView: headView
+        }
+        // Some relations need tailModel/headModel explicitly
+        if (tailView.model) {
+            options.tailModel = tailView.model
+        }
+        if (headView.model) {
+            options.headModel = headView.model
+        }
+        const view = app.factory.createModelAndView(options)
+
+        const model = view.model || view
+
+        if (body.name && model && typeof model._id === 'string') {
+            app.engine.setProperty(model, 'name', body.name)
+        }
+
+        const data = {
+            _id: view._id,
+            _type: view.constructor.name
+        }
+        if (model && model._id) {
+            data.modelId = model._id
+            data.modelType = model.constructor.name
+            data.name = model.name || ''
+        }
+
+        // Auto-expand frame to contain newly created relation
+        autoExpandFrame(diagram)
+
+        return {
+            success: true,
+            message: 'Created relation "' + (model ? model.name || body.type : body.type) + '" on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: data
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create relation: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function createChildElement(parentId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERIC_CHILD_CREATE_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'field', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required', reqInfo, body)
+    }
+
+    if (ALLOWED_CHILD_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid child type "' + body.type + '". Allowed: ' + ALLOWED_CHILD_TYPES.join(', '), reqInfo, body)
+    }
+
+    const parent = findById(parentId)
+    if (!parent) {
+        return { success: false, error: 'Parent element not found: ' + parentId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const field = body.field || CHILD_TYPE_DEFAULT_FIELDS[body.type] || null
+
+    const options = {
+        id: body.type,
+        parent: parent
+    }
+    if (field) {
+        options.field = field
+    }
+
+    try {
+        let model
+        if (body.type === 'UMLInputPin' || body.type === 'UMLOutputPin') {
+            if (!(parent instanceof type.UMLAction) || field !== CHILD_TYPE_DEFAULT_FIELDS[body.type]) {
+                return validationError('A pin requires the corresponding input or output field on a UMLAction', reqInfo, body)
+            }
+            model = app.engine.addModel(parent, field, new type[body.type]())
+        } else {
+            model = app.factory.createModel(options)
+        }
+        if (!model) return validationError('Could not create ' + body.type, reqInfo, body)
+
+        if (body.name) {
+            app.engine.setProperty(model, 'name', body.name)
+        }
+
+        return {
+            success: true,
+            message: 'Created child "' + (model ? model.name || body.type : body.type) + '" under "' + (parent.name || parentId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeElement(model)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create child: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function updateViewStyle(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, STYLE_ALLOWED_FIELDS),
+        checkFieldType(body, 'fillColor', 'string'),
+        checkFieldType(body, 'lineColor', 'string'),
+        checkFieldType(body, 'fontColor', 'string'),
+        checkFieldType(body, 'fontFace', 'string'),
+        checkFieldType(body, 'fontSize', 'number'),
+        checkFieldType(body, 'fontStyle', 'number'),
+        checkFieldType(body, 'lineStyle', 'number'),
+        checkFieldType(body, 'showShadow', 'boolean'),
+        checkFieldType(body, 'autoResize', 'boolean'),
+        checkFieldType(body, 'stereotypeDisplay', 'string'),
+        checkFieldType(body, 'suppressAttributes', 'boolean'),
+        checkFieldType(body, 'suppressOperations', 'boolean'),
+        checkFieldType(body, 'suppressReceptions', 'boolean'),
+        checkFieldType(body, 'suppressProperties', 'boolean')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (Object.keys(body).length === 0) {
+        return validationError('At least one field must be provided. Allowed fields: ' + STYLE_ALLOWED_FIELDS.join(', '), reqInfo, body)
+    }
+
+    const view = findById(id)
+    if (!view) {
+        return { success: false, error: 'View not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const updated = []
+
+    if (body.fillColor !== undefined) {
+        app.engine.setProperty(view, 'fillColor', body.fillColor)
+        updated.push('fillColor')
+    }
+    if (body.lineColor !== undefined) {
+        app.engine.setProperty(view, 'lineColor', body.lineColor)
+        updated.push('lineColor')
+    }
+    if (body.fontColor !== undefined) {
+        app.engine.setProperty(view, 'fontColor', body.fontColor)
+        updated.push('fontColor')
+    }
+    if (body.showShadow !== undefined) {
+        app.engine.setProperty(view, 'showShadow', body.showShadow)
+        updated.push('showShadow')
+    }
+    if (body.lineStyle !== undefined) {
+        app.engine.setProperty(view, 'lineStyle', body.lineStyle)
+        updated.push('lineStyle')
+    }
+
+    // Font properties: set together via Font object if any font field is provided
+    if (body.fontFace !== undefined || body.fontSize !== undefined || body.fontStyle !== undefined) {
+        const currentFont = view.font || {}
+        const face = body.fontFace !== undefined ? body.fontFace : (currentFont.face || 'Arial')
+        const size = body.fontSize !== undefined ? body.fontSize : (currentFont.size || 13)
+        const style = body.fontStyle !== undefined ? body.fontStyle : (currentFont.style || 0)
+        app.engine.setProperty(view, 'font', face + ';' + size + ';' + style)
+        if (body.fontFace !== undefined) updated.push('fontFace')
+        if (body.fontSize !== undefined) updated.push('fontSize')
+        if (body.fontStyle !== undefined) updated.push('fontStyle')
+    }
+
+    // Display control properties
+    if (body.autoResize !== undefined) {
+        app.engine.setProperty(view, 'autoResize', body.autoResize)
+        updated.push('autoResize')
+    }
+    if (body.stereotypeDisplay !== undefined) {
+        app.engine.setProperty(view, 'stereotypeDisplay', body.stereotypeDisplay)
+        updated.push('stereotypeDisplay')
+    }
+    if (body.suppressAttributes !== undefined) {
+        app.engine.setProperty(view, 'suppressAttributes', body.suppressAttributes)
+        updated.push('suppressAttributes')
+    }
+    if (body.suppressOperations !== undefined) {
+        app.engine.setProperty(view, 'suppressOperations', body.suppressOperations)
+        updated.push('suppressOperations')
+    }
+    if (body.suppressReceptions !== undefined) {
+        app.engine.setProperty(view, 'suppressReceptions', body.suppressReceptions)
+        updated.push('suppressReceptions')
+    }
+    if (body.suppressProperties !== undefined) {
+        app.engine.setProperty(view, 'suppressProperties', body.suppressProperties)
+        updated.push('suppressProperties')
+    }
+
+    return {
+        success: true,
+        message: 'Updated style (fields: ' + updated.join(', ') + ')',
+        request: Object.assign({}, reqInfo, { body: body }),
+        data: serializeViewInfo(view)
+    }
+}
+
+function undoAction(reqInfo) {
+    try {
+        app.repository.undo()
+        return {
+            success: true,
+            message: 'Undo executed',
+            request: reqInfo
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to undo: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+function redoAction(reqInfo) {
+    try {
+        app.repository.redo()
+        return {
+            success: true,
+            message: 'Redo executed',
+            request: reqInfo
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to redo: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+function searchElements(query, reqInfo) {
+    const allowedParams = ['keyword', 'type']
+    const unknownParams = Object.keys(query).filter(function (k) {
+        return allowedParams.indexOf(k) === -1
+    })
+    if (unknownParams.length > 0) {
+        return validationError('Unknown query parameter(s): ' + unknownParams.join(', ') + '. Allowed: ' + allowedParams.join(', '), reqInfo)
+    }
+
+    if (!query.keyword) {
+        return validationError('Query parameter "keyword" is required', reqInfo)
+    }
+
+    let results = app.repository.search(query.keyword)
+
+    if (query.type) {
+        results = results.filter(function (elem) {
+            return elem.constructor.name === query.type
+        })
+    }
+
+    const data = results.map(function (elem) {
+        return {
+            _id: elem._id,
+            _type: elem.constructor.name,
+            name: elem.name || '',
+            _parentId: elem._parent ? elem._parent._id : null
+        }
+    })
+
+    return {
+        success: true,
+        message: 'Found ' + data.length + ' element(s)',
+        request: reqInfo,
+        data: data
+    }
+}
+
+function layoutDiagram(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, LAYOUT_ALLOWED_FIELDS),
+        checkFieldType(body, 'direction', 'string'),
+        checkFieldType(body, 'separations', 'object'),
+        checkFieldType(body, 'edgeLineStyle', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const direction = body.direction || 'TB'
+    if (VALID_LAYOUT_DIRECTIONS.indexOf(direction) === -1) {
+        return validationError('Invalid direction "' + direction + '". Allowed: ' + VALID_LAYOUT_DIRECTIONS.join(', '), reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const separations = body.separations || { node: 20, edge: 10, rank: 50 }
+    const edgeLineStyle = body.edgeLineStyle !== undefined ? body.edgeLineStyle : 1
+
+    try {
+        // Certain diagram types have spatial containment semantics (groups
+        // containing services, lifelines containing waveforms) that the generic
+        // dagre hierarchical layout cannot handle — it treats all nodes as
+        // independent and destroys the containment. Skip dagre for these types.
+        const skipDagreTypes = ['UMLTimingDiagram', 'UMLUseCaseDiagram', 'AWSDiagram', 'AzureDiagram', 'GCPDiagram']
+        const skipDagre = skipDagreTypes.indexOf(diagram.constructor.name) !== -1
+
+        if (!skipDagre) {
+            const editor = app.diagrams.getEditor()
+            app.engine.layoutDiagram(editor, diagram, direction, separations, edgeLineStyle)
+        }
+
+        // Auto-resize frame to contain all views after layout
+        fitFrameToViews(diagram)
+
+        return {
+            success: true,
+            message: 'Layout applied to diagram "' + (diagram.name || diagramId) + '" (direction: ' + direction + ')',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeGenericDiagramDetail(diagram)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to layout diagram: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+function importProject(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, IMPORT_ALLOWED_FIELDS),
+        checkFieldType(body, 'parentId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const fileErr = fileTransfer.checkFileEntry(body.file, 'file')
+    if (fileErr) {
+        return validationError(fileErr, reqInfo, { parentId: body.parentId })
+    }
+
+    // Do not echo the file content back in the response
+    const reqInfoWithBody = Object.assign({}, reqInfo, { body: { parentId: body.parentId, file: { path: body.file.path, encoding: body.file.encoding } } })
+
+    let parent
+    if (body.parentId) {
+        parent = findById(body.parentId)
+        if (!parent) {
+            return { success: false, error: 'Parent not found: ' + body.parentId, request: reqInfoWithBody }
+        }
+    } else {
+        parent = app.project.getProject()
+        if (!parent) {
+            return { success: false, error: 'No project found. Open a project first.', request: reqInfoWithBody }
+        }
+    }
+
+    try {
+        // Base64 input is decoded by the bridge before crossing into QuickJS.
+        if (body.file.encoding !== 'utf8') throw new Error('Expected UTF-8 model data')
+        app.project.importFromJson(parent, body.file.content)
+        return {
+            success: true,
+            message: 'Imported "' + body.file.path + '"',
+            request: reqInfoWithBody,
+            data: { fileName: body.file.path }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to import: ' + (e.message || String(e)),
+            request: reqInfoWithBody
+        }
+    }
+}
+
+// ============================================================
+// Phase 3: New API Endpoints
+// ============================================================
+
+// --- 3B. Export All Diagrams ---
+
+const EXPORT_ALL_ALLOWED_FIELDS = ['format']
+
+function exportAllDiagrams(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, EXPORT_ALL_ALLOWED_FIELDS),
+        checkFieldType(body, 'format', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    const format = (body.format || 'png').toLowerCase()
+    if (VALID_EXPORT_FORMATS.indexOf(format) === -1) {
+        return validationError('Invalid format "' + body.format + '". Allowed: ' + VALID_EXPORT_FORMATS.join(', '), reqInfo, body)
+    }
+
+    const diagrams = app.repository.select('@Diagram')
+    if (diagrams.length === 0) {
+        return validationError('No diagrams found in project', reqInfo, body)
+    }
+
+    const reqInfoWithBody = Object.assign({}, reqInfo, { body: body })
+
+    // Diagrams may share a name; keep every file by numbering duplicates.
+    const usedNames = {}
+    const fileNames = diagrams.map(function (diagram) {
+        const base = diagramFileName(diagram, format)
+        usedNames[base] = (usedNames[base] || 0) + 1
+        if (usedNames[base] === 1) {
+            return base
+        }
+        return base.substring(0, base.length - format.length - 1) + '_' + usedNames[base] + '.' + format
+    })
+
+    const files = diagrams.map(function (diagram, i) {
+        return { name: diagram.name, diagramId: diagram._id, path: fileNames[i] }
+    })
+    return {
+        success: true,
+        message: 'Exported ' + files.length + ' diagram(s) as ' + format,
+        request: reqInfoWithBody,
+        data: { count: files.length, format, files }
+    }
+}
+
+// --- 3C. Project Operations ---
+
+function newProject(reqInfo) {
+    try {
+        app.commands.execute('application:new')
+        return {
+            success: true,
+            message: 'Requested a new project',
+            request: reqInfo
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create new project: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+function closeProject(reqInfo) {
+    try {
+        app.commands.execute('project:close')
+        return {
+            success: true,
+            message: 'Requested project close',
+            request: reqInfo
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to close project: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+const FRAGMENT_EXPORT_ALLOWED_FIELDS = ['elementId']
+
+function exportFragment(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, FRAGMENT_EXPORT_ALLOWED_FIELDS),
+        checkFieldType(body, 'elementId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.elementId) {
+        return validationError('Field "elementId" is required', reqInfo, body)
+    }
+
+    const element = findById(body.elementId)
+    if (!element) {
+        return validationError('Element not found: ' + body.elementId, reqInfo, body)
+    }
+
+    const fileName = (element.name || element._id).replace(/[/\\:*?"<>|]/g, '_') + '.mfj'
+    try {
+        const content = app.repository.writeObject(element)
+        return {
+            success: true,
+            message: 'Exported element "' + (element.name || body.elementId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: { elementId: body.elementId, file: fileTransfer.textEntry(fileName, content) }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to export fragment: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- 3D. Create View Of Existing Model ---
+
+const CREATE_VIEW_OF_ALLOWED_FIELDS = ['modelId', 'x', 'y']
+
+function createViewOf(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, CREATE_VIEW_OF_ALLOWED_FIELDS),
+        checkFieldType(body, 'modelId', 'string'),
+        checkFieldType(body, 'x', 'number'),
+        checkFieldType(body, 'y', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.modelId) {
+        return validationError('Field "modelId" is required', reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const model = findById(body.modelId)
+    if (!model) {
+        return validationError('Model not found: ' + body.modelId, reqInfo, body)
+    }
+
+    try {
+        // Ensure the target diagram is the active diagram.
+        // StarUML's createViewOf internally uses app.diagrams.getEditor()
+        // which returns the editor for the currently active diagram.
+        // Without this, views get placed on whichever diagram is currently open.
+        app.diagrams.setCurrentDiagram(diagram)
+
+        const view = app.factory.createViewOf({
+            model: model,
+            diagram: diagram,
+            x: body.x !== undefined ? body.x : 100,
+            y: body.y !== undefined ? body.y : 100
+        })
+
+        return {
+            success: true,
+            message: 'Created view of "' + (model.name || body.modelId) + '" on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeViewInfo(view)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create view: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- 3E. Element Relationships ---
+
+function getElementRelationships(id, reqInfo) {
+    const element = findById(id)
+    if (!element) {
+        return { success: false, error: 'Element not found: ' + id, request: reqInfo }
+    }
+
+    try {
+        const rels = app.repository.getRelationshipsOf(element)
+        const data = rels.map(function (rel) {
+            const result = {
+                _id: rel._id,
+                _type: rel.constructor.name,
+                name: rel.name || ''
+            }
+            if (rel.source) {
+                result.sourceId = rel.source._id
+            } else if (rel.end1 && rel.end1.reference) {
+                result.sourceId = rel.end1.reference._id
+            }
+            if (rel.target) {
+                result.targetId = rel.target._id
+            } else if (rel.end2 && rel.end2.reference) {
+                result.targetId = rel.end2.reference._id
+            }
+            return result
+        })
+
+        return {
+            success: true,
+            message: 'Retrieved ' + data.length + ' relationship(s) for "' + (element.name || id) + '"',
+            request: reqInfo,
+            data: data
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to get relationships: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+// --- 3F. Model Views ---
+
+function getElementViews(id, reqInfo) {
+    const element = findById(id)
+    if (!element) {
+        return { success: false, error: 'Element not found: ' + id, request: reqInfo }
+    }
+
+    try {
+        const views = app.repository.getViewsOf(element)
+        const data = views.map(function (view) {
+            const result = {
+                viewId: view._id,
+                viewType: view.constructor.name
+            }
+            if (view._parent) {
+                result.diagramId = view._parent._id
+                result.diagramName = view._parent.name || ''
+            }
+            return result
+        })
+
+        return {
+            success: true,
+            message: 'Retrieved ' + data.length + ' view(s) for "' + (element.name || id) + '"',
+            request: reqInfo,
+            data: data
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to get views: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+// --- 3G. Edge Reconnect ---
+
+const RECONNECT_ALLOWED_FIELDS = ['newSourceId', 'newTargetId']
+
+function reconnectEdge(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, RECONNECT_ALLOWED_FIELDS),
+        checkFieldType(body, 'newSourceId', 'string'),
+        checkFieldType(body, 'newTargetId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.newSourceId && !body.newTargetId) {
+        return validationError('At least one of "newSourceId" or "newTargetId" is required', reqInfo, body)
+    }
+
+    const view = findById(id)
+    if (!view) {
+        return { success: false, error: 'View not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const diagram = view._parent
+    if (!diagram || !diagram.ownedViews) {
+        return validationError('View is not on a diagram', reqInfo, body)
+    }
+
+    try {
+        const currentTailView = view.tail
+        const currentHeadView = view.head
+        const newTailView = body.newSourceId ? findViewOnDiagramByAnyId(diagram, body.newSourceId) : currentTailView
+        const newHeadView = body.newTargetId ? findViewOnDiagramByAnyId(diagram, body.newTargetId) : currentHeadView
+
+        if (body.newSourceId && !newTailView) {
+            return validationError('New source not found on diagram: ' + body.newSourceId, reqInfo, body)
+        }
+        if (body.newTargetId && !newHeadView) {
+            return validationError('New target not found on diagram: ' + body.newTargetId, reqInfo, body)
+        }
+
+        const newTailModel = newTailView.model || null
+        const newHeadModel = newHeadView.model || null
+
+        // Update model references (different relationship types use different properties)
+        if (view.model) {
+            if (body.newSourceId && newTailModel) {
+                if (view.model.end1 && typeof view.model.end1.reference !== 'undefined') {
+                    app.engine.setProperty(view.model.end1, 'reference', newTailModel)
+                } else if (typeof view.model.source !== 'undefined') {
+                    app.engine.setProperty(view.model, 'source', newTailModel)
+                }
+            }
+            if (body.newTargetId && newHeadModel) {
+                if (view.model.end2 && typeof view.model.end2.reference !== 'undefined') {
+                    app.engine.setProperty(view.model.end2, 'reference', newHeadModel)
+                } else if (typeof view.model.target !== 'undefined') {
+                    app.engine.setProperty(view.model, 'target', newHeadModel)
+                }
+            }
+        }
+
+        // Update view connections
+        if (body.newSourceId) {
+            app.engine.setProperty(view, 'tail', newTailView)
+        }
+        if (body.newTargetId) {
+            app.engine.setProperty(view, 'head', newHeadView)
+        }
+
+        // Clear stale waypoints and re-route edge between new endpoints
+        clearEdgeWaypoints(view)
+
+        return {
+            success: true,
+            message: 'Reconnected edge',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeViewInfo(view)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to reconnect edge: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- 3H. Element Relocate ---
+
+const RELOCATE_ALLOWED_FIELDS = ['newParentId', 'field']
+
+function relocateElement(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, RELOCATE_ALLOWED_FIELDS),
+        checkFieldType(body, 'newParentId', 'string'),
+        checkFieldType(body, 'field', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.newParentId) {
+        return validationError('Field "newParentId" is required', reqInfo, body)
+    }
+
+    const element = findById(id)
+    if (!element) {
+        return { success: false, error: 'Element not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const newParent = findById(body.newParentId)
+    if (!newParent) {
+        return validationError('New parent not found: ' + body.newParentId, reqInfo, body)
+    }
+
+    try {
+        const field = body.field || 'ownedElements'
+        app.engine.relocate(element, newParent, field)
+
+        return {
+            success: true,
+            message: 'Relocated "' + (element.name || id) + '" to "' + (newParent.name || body.newParentId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializeElement(element)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to relocate element: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- 3I. Open Diagram ---
+
+function openDiagram(id, reqInfo) {
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: reqInfo }
+    }
+
+    try {
+        app.modelExplorer.select(diagram)
+        app.diagrams.setCurrentDiagram(diagram)
+        return {
+            success: true,
+            message: 'Opened diagram "' + (diagram.name || id) + '"',
+            request: reqInfo,
+            data: serializeGenericDiagramDetail(diagram)
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to open diagram: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+// --- 3J. Model Validation ---
+
+function validateModel(reqInfo) {
+    try {
+        // v8 does not expose native validation results to scripts. Check the
+        // serialized model for broken references and duplicate IDs instead.
+        const data = []
+        const ids = new Set()
+        const references = []
+        function report(element, message) {
+            data.push({ elementId: element._id, elementName: element.name || '', message, severity: 'error' })
+        }
+        function visit(value, owner) {
+            if (!value || typeof value !== 'object') return
+            if (value._id) {
+                owner = value
+                if (ids.has(value._id)) report(owner, 'Duplicate ID: ' + value._id)
+                ids.add(value._id)
+            }
+            if (value.$ref) references.push({ owner, id: value.$ref })
+            for (const child of Object.values(value)) visit(child, owner)
+        }
+        const project = JSON.parse(app.repository.writeObject(app.project.getProject()))
+        visit(project, project)
+        for (const ref of references) {
+            if (!ids.has(ref.id)) report(ref.owner, 'Unresolved reference: ' + ref.id)
+        }
+        return {
+            success: true,
+            message: 'Checked IDs and references with ' + data.length + ' result(s)',
+            request: reqInfo,
+            data: data
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to validate: ' + (e.message || String(e)),
+            request: reqInfo
+        }
+    }
+}
+
+// --- 3K. Diagram Zoom ---
+
+const ZOOM_ALLOWED_FIELDS = ['level']
+
+function setDiagramZoom(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, ZOOM_ALLOWED_FIELDS),
+        checkFieldType(body, 'level', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (body.level === undefined) {
+        return validationError('Field "level" is required', reqInfo, body)
+    }
+
+    if (body.level < 0.1 || body.level > 10) {
+        return validationError('Field "level" must be between 0.1 and 10', reqInfo, body)
+    }
+
+    const diagram = findById(id)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    try {
+        // Ensure the target diagram is active before setting zoom
+        app.diagrams.setCurrentDiagram(diagram)
+        app.diagrams.setZoomLevel(body.level)
+        return {
+            success: true,
+            message: 'Set zoom level to ' + body.level + ' on diagram "' + (diagram.name || id) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: { level: body.level }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to set zoom level: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- #6. Alignment / Distribution ---
+
+const VALID_ALIGNMENT_ACTIONS = [
+    'align-left', 'align-right', 'align-center',
+    'align-top', 'align-bottom', 'align-middle',
+    'space-equally-horizontally', 'space-equally-vertically',
+    'set-width-equally', 'set-height-equally', 'set-size-equally',
+    'send-to-back', 'bring-to-front'
+]
+const ALIGN_ALLOWED_FIELDS = ['viewIds', 'action']
+
+function alignViews(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, ALIGN_ALLOWED_FIELDS),
+        checkFieldType(body, 'action', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.action) {
+        return validationError('Field "action" is required. Allowed: ' + VALID_ALIGNMENT_ACTIONS.join(', '), reqInfo, body)
+    }
+    if (VALID_ALIGNMENT_ACTIONS.indexOf(body.action) === -1) {
+        return validationError('Invalid action "' + body.action + '". Allowed: ' + VALID_ALIGNMENT_ACTIONS.join(', '), reqInfo, body)
+    }
+    if (!body.viewIds || !Array.isArray(body.viewIds) || body.viewIds.length < 2) {
+        return validationError('Field "viewIds" is required and must be an array of at least 2 view IDs', reqInfo, body)
+    }
+
+    // Resolve views
+    const views = []
+    for (let i = 0; i < body.viewIds.length; i++) {
+        const v = app.repository.get(body.viewIds[i])
+        if (!v) {
+            return validationError('View not found: ' + body.viewIds[i], reqInfo, body)
+        }
+        views.push(v)
+    }
+
+    try {
+        // Set selection to the specified views, execute alignment command, then clear
+        app.selections.deselectAll()
+        app.selections.selectViews(views)
+        app.commands.execute('alignment:' + body.action)
+        app.selections.deselectAll()
+
+        return {
+            success: true,
+            message: 'Executed alignment action "' + body.action + '" on ' + views.length + ' views',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: { action: body.action, viewCount: views.length }
+        }
+    } catch (e) {
+        app.selections.deselectAll()
+        return {
+            success: false,
+            error: 'Failed to execute alignment: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- #7. Mermaid Import ---
+
+const MERMAID_ALLOWED_FIELDS = ['code', 'parentId']
+const VALID_MERMAID_TYPES = ['classDiagram', 'sequenceDiagram', 'flowchart', 'erDiagram', 'mindmap', 'requirementDiagram', 'stateDiagram']
+
+function importMermaid(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, MERMAID_ALLOWED_FIELDS),
+        checkFieldType(body, 'code', 'string'),
+        checkFieldType(body, 'parentId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.code || body.code.trim() === '') {
+        return validationError('Field "code" is required (Mermaid syntax text)', reqInfo, body)
+    }
+
+    if (body.parentId) {
+        return validationError('The StarUML 8 Mermaid API does not accept parentId', reqInfo, body)
+    }
+    // The bridge runs the native generate_diagram API after validation.
+    return {
+        success: true,
+        message: 'Mermaid diagram generated successfully',
+        request: Object.assign({}, reqInfo, { body: { code: body.code.substring(0, 100) + '...' } }),
+        data: { supportedTypes: VALID_MERMAID_TYPES }
+    }
+}
+
+// --- #8. Diagram Generator ---
+
+const VALID_GENERATOR_TYPES = ['overview', 'overview-expanded', 'type-hierarchy', 'package-structure']
+const GENERATOR_ALLOWED_FIELDS = ['type', 'parentId']
+
+function generateDiagram(body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, GENERATOR_ALLOWED_FIELDS),
+        checkFieldType(body, 'type', 'string'),
+        checkFieldType(body, 'parentId', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.type) {
+        return validationError('Field "type" is required. Allowed: ' + VALID_GENERATOR_TYPES.join(', '), reqInfo, body)
+    }
+    if (VALID_GENERATOR_TYPES.indexOf(body.type) === -1) {
+        return validationError('Invalid generator type "' + body.type + '". Allowed: ' + VALID_GENERATOR_TYPES.join(', '), reqInfo, body)
+    }
+
+    const models = app.selections.getSelectedModels()
+    const views = app.selections.getSelectedViews()
+    let base = body.parentId !== undefined ? findById(body.parentId) : models[0]
+    if (body.parentId === undefined && !(base instanceof type.UMLPackage)) {
+        base = app.diagrams.getCurrentDiagram()
+        while (base && !(base instanceof type.UMLPackage)) base = base._parent
+    }
+    if (!(base instanceof type.UMLPackage)) {
+        return validationError('Specify a UML package or model as parentId, or select one in StarUML.', reqInfo, body)
+    }
+
+    try {
+        // StarUML 8 generators use the selection and ignore command arguments.
+        const before = new Set(base.ownedElements.map(element => element._id))
+        app.selections.selectModel(base)
+        if (app.selections.getSelected()?._id !== base._id) {
+            throw new Error('Could not select the requested package')
+        }
+        app.commands.execute('diagram-generator:' + body.type)
+        const diagram = base.ownedElements.find(element =>
+            element instanceof type.Diagram && !before.has(element._id))
+        if (!diagram) throw new Error('No new diagram was created in the requested package')
+        return {
+            success: true,
+            message: 'Generated "' + body.type + '" diagram',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: { type: body.type, ...serializeGenericDiagramDetail(diagram) }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to generate diagram: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    } finally {
+        app.selections.select(models, views)
+    }
+}
+
+// --- #9. Move Up / Move Down (Reorder) ---
+
+const REORDER_ALLOWED_FIELDS = ['direction']
+const VALID_REORDER_DIRECTIONS = ['up', 'down']
+
+function reorderElement(id, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, REORDER_ALLOWED_FIELDS),
+        checkFieldType(body, 'direction', 'string')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.direction) {
+        return validationError('Field "direction" is required. Allowed: ' + VALID_REORDER_DIRECTIONS.join(', '), reqInfo, body)
+    }
+    if (VALID_REORDER_DIRECTIONS.indexOf(body.direction) === -1) {
+        return validationError('Invalid direction "' + body.direction + '". Allowed: ' + VALID_REORDER_DIRECTIONS.join(', '), reqInfo, body)
+    }
+
+    const elem = app.repository.get(id)
+    if (!elem) {
+        return { success: false, error: 'Element not found: ' + id, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    if (!elem._parent) {
+        return validationError('Element has no parent and cannot be reordered', reqInfo, body)
+    }
+
+    // Find the parent field containing this element
+    let parentField = null
+    const parent = elem._parent
+    const keys = Object.keys(parent)
+    for (let i = 0; i < keys.length; i++) {
+        const val = parent[keys[i]]
+        if (Array.isArray(val) && val.indexOf(elem) !== -1) {
+            parentField = keys[i]
+            break
+        }
+    }
+
+    if (!parentField) {
+        return validationError('Could not determine parent field for element', reqInfo, body)
+    }
+
+    try {
+        if (body.direction === 'up') {
+            app.engine.moveUp(parent, parentField, elem)
+        } else {
+            app.engine.moveDown(parent, parentField, elem)
+        }
+
+        return {
+            success: true,
+            message: 'Moved element "' + (elem.name || id) + '" ' + body.direction + ' in ' + parentField,
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: { _id: elem._id, _type: elem.constructor.name, field: parentField }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to reorder: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// --- #3. UMLLinkObject ---
+
+const LINK_OBJECT_ALLOWED_FIELDS = ['name', 'sourceId', 'targetId', 'x1', 'y1', 'x2', 'y2']
+
+function createLinkObject(diagramId, body, reqInfo) {
+    const err = validate([
+        checkUnknownFields(body, LINK_OBJECT_ALLOWED_FIELDS),
+        checkFieldType(body, 'name', 'string'),
+        checkFieldType(body, 'sourceId', 'string'),
+        checkFieldType(body, 'targetId', 'string'),
+        checkFieldType(body, 'x1', 'number'),
+        checkFieldType(body, 'y1', 'number'),
+        checkFieldType(body, 'x2', 'number'),
+        checkFieldType(body, 'y2', 'number')
+    ])
+    if (err) {
+        return validationError(err, reqInfo, body)
+    }
+
+    if (!body.sourceId || !body.targetId) {
+        return validationError('Fields "sourceId" and "targetId" are required (object model IDs)', reqInfo, body)
+    }
+
+    const diagram = findById(diagramId)
+    if (!diagram || !diagram.ownedViews) {
+        return { success: false, error: 'Diagram not found: ' + diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+    }
+
+    const sourceModel = app.repository.get(body.sourceId)
+    if (!sourceModel) {
+        return validationError('sourceId not found: ' + body.sourceId, reqInfo, body)
+    }
+    const targetModel = app.repository.get(body.targetId)
+    if (!targetModel) {
+        return validationError('targetId not found: ' + body.targetId, reqInfo, body)
+    }
+
+    const tailView = findViewOnDiagram(diagram, body.sourceId)
+    const headView = findViewOnDiagram(diagram, body.targetId)
+    if (!tailView) {
+        return validationError('sourceId does not have a view on this diagram', reqInfo, body)
+    }
+    if (!headView) {
+        return validationError('targetId does not have a view on this diagram', reqInfo, body)
+    }
+
+    const x1 = body.x1 !== undefined ? body.x1 : 200
+    const y1 = body.y1 !== undefined ? body.y1 : 200
+    const x2 = body.x2 !== undefined ? body.x2 : 300
+    const y2 = body.y2 !== undefined ? body.y2 : 250
+
+    try {
+        // With two objects, v8 creates an object, link and connector but returns
+        // null. Resolve the new connector without creating a second link.
+        const before = new Set(diagram.ownedViews.map(v => v._id))
+        let view = app.factory.createModelAndView({
+            id: 'UMLLinkObject',
+            parent: diagram._parent,
+            diagram: diagram,
+            tailView: tailView,
+            headView: headView,
+            tailModel: sourceModel,
+            headModel: targetModel,
+            x1: x1,
+            y1: y1,
+            x2: x2,
+            y2: y2
+        })
+
+        if (!view) {
+            view = diagram.ownedViews.find(v => !before.has(v._id) && v instanceof type.UMLLinkObjectLinkView)
+        }
+        if (!view) {
+            return { success: false, error: 'Failed to create UMLLinkObject. Factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        const model = view.model || view
+        if (body.name && model && typeof model._id === 'string') {
+            app.engine.setProperty(model, 'name', body.name)
+        }
+
+        autoExpandFrame(diagram)
+        return {
+            success: true,
+            message: 'Created UMLLinkObject on diagram "' + (diagram.name || diagramId) + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: {
+                _id: view._id,
+                _type: view.constructor.name,
+                modelId: model ? model._id : undefined,
+                modelType: model ? model.constructor.name : undefined,
+                name: model ? model.name || '' : ''
+            }
+        }
+    } catch (e) {
+        return {
+            success: false,
+            error: 'Failed to create UMLLinkObject: ' + (e.message || String(e)),
+            request: Object.assign({}, reqInfo, { body: body })
+        }
+    }
+}
+
+// ============================================================
+// Router
+// ============================================================
+
+function parseUrl(url) {
+    const parts = url.split('?')
+    const path = parts[0]
+    const query = {}
+    if (parts[1]) {
+        try {
+            parts[1].split('&').forEach(function (param) {
+                const idx = param.indexOf('=')
+                const key = idx === -1 ? param : param.substring(0, idx)
+                const val = idx === -1 ? '' : param.substring(idx + 1)
+                query[decodeURIComponent(key)] = decodeURIComponent(val)
+            })
+        } catch (e) {
+            return { path: path, query: query, error: 'Invalid URL encoding' }
+        }
+    }
+    return { path: path, query: query }
+}
+
+function decodePathParam(value) {
+    try {
+        return decodeURIComponent(value)
+    } catch (e) {
+        return value
+    }
+}
+
+function route(method, url, body) {
+    // Ensure body is a valid object for mutation requests
+    if (body !== null && body !== undefined && typeof body !== 'object') {
+        return { success: false, error: 'Request body must be a JSON object', request: { method: method, path: url } }
+    }
+    if (!body) {
+        body = {}
+    }
+
+    const parsed = parseUrl(url)
+    if (parsed.error) {
+        return { success: false, error: parsed.error, request: { method: method, path: url } }
+    }
+    let path = parsed.path
+    const query = parsed.query
+
+    if (path.length > 1 && path[path.length - 1] === '/') {
+        path = path.substring(0, path.length - 1)
+    }
+
+    const reqInfo = { method: method, path: path }
+    if (Object.keys(query).length > 0) {
+        reqInfo.query = query
+    }
+
+    let match
+
+    // GET /api/erd/diagrams
+    if (method === 'GET' && path === '/api/erd/diagrams') {
+        return getDiagrams(reqInfo)
+    }
+
+    // POST /api/erd/diagrams
+    if (method === 'POST' && path === '/api/erd/diagrams') {
+        return createDiagram(body, reqInfo)
+    }
+
+    // /api/erd/diagrams/:id
+    match = path.match(/^\/api\/erd\/diagrams\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagram(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateDiagram(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteDiagram(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // GET /api/erd/data-models
+    if (method === 'GET' && path === '/api/erd/data-models') {
+        return getDataModels(reqInfo)
+    }
+
+    // POST /api/erd/data-models
+    if (method === 'POST' && path === '/api/erd/data-models') {
+        return createDataModel(body, reqInfo)
+    }
+
+    // /api/erd/data-models/:id
+    match = path.match(/^\/api\/erd\/data-models\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDataModel(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateDataModel(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteDataModel(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // GET /api/erd/entities
+    if (method === 'GET' && path === '/api/erd/entities') {
+        return getEntities(query, reqInfo)
+    }
+
+    // POST /api/erd/entities
+    if (method === 'POST' && path === '/api/erd/entities') {
+        return createEntity(body, reqInfo)
+    }
+
+    // /api/erd/entities/:id
+    match = path.match(/^\/api\/erd\/entities\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getEntity(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateEntity(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteEntity(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/erd/entities/:id/columns
+    match = path.match(/^\/api\/erd\/entities\/([^/]+)\/columns$/)
+    if (match) {
+        if (method === 'GET') {
+            return getColumns(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createColumn(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/erd/columns/:id
+    match = path.match(/^\/api\/erd\/columns\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getColumn(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateColumn(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteColumn(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/elements/:id/tags
+    match = path.match(/^\/api\/elements\/([^/]+)\/tags$/)
+    if (match) {
+        if (method === 'GET') {
+            return getTags(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createTag(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/tags/:id
+    match = path.match(/^\/api\/tags\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getTag(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateTag(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteTag(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // GET /api/erd/relationships
+    if (method === 'GET' && path === '/api/erd/relationships') {
+        return getRelationships(query, reqInfo)
+    }
+
+    // POST /api/erd/relationships
+    if (method === 'POST' && path === '/api/erd/relationships') {
+        return createRelationship(body, reqInfo)
+    }
+
+    // /api/erd/relationships/:id
+    match = path.match(/^\/api\/erd\/relationships\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getRelationship(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateRelationship(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteRelationship(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/erd/entities/:id/sequences
+    match = path.match(/^\/api\/erd\/entities\/([^/]+)\/sequences$/)
+    if (match) {
+        if (method === 'GET') {
+            return getSequences(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createSequence(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/erd/sequences/:id
+    match = path.match(/^\/api\/erd\/sequences\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getSequence(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateSequence(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteSequence(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/erd/entities/:id/indexes
+    match = path.match(/^\/api\/erd\/entities\/([^/]+)\/indexes$/)
+    if (match) {
+        if (method === 'GET') {
+            return getIndexes(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createIndex(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/erd/indexes/:id
+    match = path.match(/^\/api\/erd\/indexes\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getIndex(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateIndex(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteIndex(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // POST /api/erd/postgresql/ddl
+    if (method === 'POST' && path === '/api/erd/postgresql/ddl') {
+        return generatePostgresqlDDL(body, reqInfo)
+    }
+
+    // ============ Sequence Diagram Routes ============
+
+    // GET /api/seq/interactions
+    if (method === 'GET' && path === '/api/seq/interactions') {
+        return getInteractions(reqInfo)
+    }
+
+    // POST /api/seq/interactions
+    if (method === 'POST' && path === '/api/seq/interactions') {
+        return createInteraction(body, reqInfo)
+    }
+
+    // /api/seq/interactions/:id
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getInteraction(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateInteraction(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteInteraction(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // GET /api/seq/diagrams
+    if (method === 'GET' && path === '/api/seq/diagrams') {
+        return getSeqDiagrams(reqInfo)
+    }
+
+    // POST /api/seq/diagrams
+    if (method === 'POST' && path === '/api/seq/diagrams') {
+        return createSeqDiagram(body, reqInfo)
+    }
+
+    // /api/seq/diagrams/:id
+    match = path.match(/^\/api\/seq\/diagrams\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getSeqDiagram(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateSeqDiagram(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteSeqDiagram(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/interactions/:id/lifelines
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)\/lifelines$/)
+    if (match) {
+        if (method === 'GET') {
+            return getLifelines(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createLifeline(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/lifelines/:id
+    match = path.match(/^\/api\/seq\/lifelines\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getLifeline(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateLifeline(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteLifeline(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/interactions/:id/messages
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)\/messages$/)
+    if (match) {
+        if (method === 'GET') {
+            return getMessages(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createMessage(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/messages/:id
+    match = path.match(/^\/api\/seq\/messages\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getMessage(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateMessage(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteMessage(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/interactions/:id/combined-fragments
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)\/combined-fragments$/)
+    if (match) {
+        if (method === 'GET') {
+            return getCombinedFragments(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createCombinedFragment(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/combined-fragments/:id
+    match = path.match(/^\/api\/seq\/combined-fragments\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getCombinedFragment(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateCombinedFragment(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteCombinedFragment(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/combined-fragments/:id/operands
+    match = path.match(/^\/api\/seq\/combined-fragments\/([^/]+)\/operands$/)
+    if (match) {
+        if (method === 'GET') {
+            return getOperands(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createOperand(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/operands/:id
+    match = path.match(/^\/api\/seq\/operands\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getOperand(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateOperand(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteOperand(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/interactions/:id/state-invariants
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)\/state-invariants$/)
+    if (match) {
+        if (method === 'GET') {
+            return getStateInvariants(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createStateInvariant(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/state-invariants/:id
+    match = path.match(/^\/api\/seq\/state-invariants\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getStateInvariant(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateStateInvariant(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteStateInvariant(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/seq/interactions/:id/interaction-uses
+    match = path.match(/^\/api\/seq\/interactions\/([^/]+)\/interaction-uses$/)
+    if (match) {
+        if (method === 'GET') {
+            return getInteractionUses(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createInteractionUse(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/seq/interaction-uses/:id
+    match = path.match(/^\/api\/seq\/interaction-uses\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getInteractionUse(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateInteractionUse(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteInteractionUse(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    if (method === 'POST' && path === '/api/project/export-doc') {
+        const error = checkUnknownFields(body, ['format'])
+        if (error || body.format !== 'html') {
+            return validationError(error || 'StarUML 8 CLI supports HTML documentation only', reqInfo, body)
+        }
+        return {
+            success: true, message: 'Exported project as html',
+            request: Object.assign({}, reqInfo, { body }), data: { format: 'html' }
+        }
+    }
+
+    // POST /api/project/import
+    if (method === 'POST' && path === '/api/project/import') {
+        return importProject(body, reqInfo)
+    }
+
+    // POST /api/project/new
+    if (method === 'POST' && path === '/api/project/new') {
+        return newProject(reqInfo)
+    }
+
+    // POST /api/project/close
+    if (method === 'POST' && path === '/api/project/close') {
+        return closeProject(reqInfo)
+    }
+
+    // POST /api/project/export
+    if (method === 'POST' && path === '/api/project/export') {
+        return exportFragment(body, reqInfo)
+    }
+
+    // POST /api/project/export-all
+    if (method === 'POST' && path === '/api/project/export-all') {
+        return exportAllDiagrams(body, reqInfo)
+    }
+
+    // POST /api/validate
+    if (method === 'POST' && path === '/api/validate') {
+        return validateModel(reqInfo)
+    }
+
+    // POST /api/undo
+    if (method === 'POST' && path === '/api/undo') {
+        return undoAction(reqInfo)
+    }
+
+    // POST /api/redo
+    if (method === 'POST' && path === '/api/redo') {
+        return redoAction(reqInfo)
+    }
+
+    // GET /api/search
+    if (method === 'GET' && path === '/api/search') {
+        return searchElements(query, reqInfo)
+    }
+
+    // POST /api/views/align
+    if (method === 'POST' && path === '/api/views/align') {
+        return alignViews(body, reqInfo)
+    }
+
+    // POST /api/mermaid/import
+    if (method === 'POST' && path === '/api/mermaid/import') {
+        return importMermaid(body, reqInfo)
+    }
+
+    // POST /api/diagrams/generate
+    if (method === 'POST' && path === '/api/diagrams/generate') {
+        return generateDiagram(body, reqInfo)
+    }
+
+    // PUT /api/elements/:id/reorder
+    match = path.match(/^\/api\/elements\/([^/]+)\/reorder$/)
+    if (match && method === 'PUT') {
+        return reorderElement(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // ============ Generic / Cross-diagram Routes ============
+
+    // GET /api/diagrams
+    if (method === 'GET' && path === '/api/diagrams') {
+        return getAllDiagrams(query, reqInfo)
+    }
+
+    // POST /api/diagrams (create any diagram type)
+    if (method === 'POST' && path === '/api/diagrams') {
+        return createGenericDiagram(body, reqInfo)
+    }
+
+    // POST /api/diagrams/:id/export
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/export$/)
+    if (match && method === 'POST') {
+        return exportDiagramImage(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // POST /api/diagrams/:id/layout
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/layout$/)
+    if (match && method === 'POST') {
+        return layoutDiagram(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/diagrams/:id/elements
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/elements$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagramElements(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createDiagramElement(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/diagrams/:id/relations
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/relations$/)
+    if (match && method === 'POST') {
+        return createDiagramRelation(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/diagrams/:id/notes
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/notes$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagramNotes(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createNote(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/notes/:id
+    match = path.match(/^\/api\/notes\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getNote(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateNote(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteNote(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/diagrams/:id/note-links
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/note-links$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagramNoteLinks(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createNoteLink(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/note-links/:id
+    match = path.match(/^\/api\/note-links\/([^/]+)$/)
+    if (match && method === 'DELETE') {
+        return deleteNoteLink(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/diagrams/:id/free-lines
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/free-lines$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagramFreeLines(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createFreeLine(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/free-lines/:id
+    match = path.match(/^\/api\/free-lines\/([^/]+)$/)
+    if (match && method === 'DELETE') {
+        return deleteFreeLine(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/diagrams/:id/shapes
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/shapes$/)
+    if (match) {
+        if (method === 'GET') {
+            return getDiagramShapes(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'POST') {
+            return createShape(decodePathParam(match[1]), body, reqInfo)
+        }
+    }
+
+    // /api/diagrams/:id/create-view-of
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/create-view-of$/)
+    if (match && method === 'POST') {
+        return createViewOf(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/diagrams/:id/link-object
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/link-object$/)
+    if (match && method === 'POST') {
+        return createLinkObject(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/diagrams/:id/open
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/open$/)
+    if (match && method === 'POST') {
+        return openDiagram(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/diagrams/:id/zoom
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/zoom$/)
+    if (match && method === 'PUT') {
+        return setDiagramZoom(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/diagrams/:id/views
+    match = path.match(/^\/api\/diagrams\/([^/]+)\/views$/)
+    if (match && method === 'GET') {
+        return getDiagramViews(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/diagrams/:id (generic GET/PUT/DELETE)
+    match = path.match(/^\/api\/diagrams\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getGenericDiagram(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateGenericDiagram(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteGenericDiagram(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/shapes/:id
+    match = path.match(/^\/api\/shapes\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getShape(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateShape(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteShape(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // /api/views/:id/reconnect
+    match = path.match(/^\/api\/views\/([^/]+)\/reconnect$/)
+    if (match && method === 'PUT') {
+        return reconnectEdge(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/views/:id/style
+    match = path.match(/^\/api\/views\/([^/]+)\/style$/)
+    if (match && method === 'PUT') {
+        return updateViewStyle(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/views/:id
+    match = path.match(/^\/api\/views\/([^/]+)$/)
+    if (match && method === 'PUT') {
+        return updateView(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/elements/:id/relationships
+    match = path.match(/^\/api\/elements\/([^/]+)\/relationships$/)
+    if (match && method === 'GET') {
+        return getElementRelationships(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/elements/:id/views
+    match = path.match(/^\/api\/elements\/([^/]+)\/views$/)
+    if (match && method === 'GET') {
+        return getElementViews(decodePathParam(match[1]), reqInfo)
+    }
+
+    // /api/elements/:id/relocate
+    match = path.match(/^\/api\/elements\/([^/]+)\/relocate$/)
+    if (match && method === 'PUT') {
+        return relocateElement(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/elements/:id/children
+    match = path.match(/^\/api\/elements\/([^/]+)\/children$/)
+    if (match && method === 'POST') {
+        return createChildElement(decodePathParam(match[1]), body, reqInfo)
+    }
+
+    // /api/elements/:id
+    match = path.match(/^\/api\/elements\/([^/]+)$/)
+    if (match) {
+        if (method === 'GET') {
+            return getElement(decodePathParam(match[1]), reqInfo)
+        }
+        if (method === 'PUT') {
+            return updateGenericElement(decodePathParam(match[1]), body, reqInfo)
+        }
+        if (method === 'DELETE') {
+            return deleteGenericElement(decodePathParam(match[1]), reqInfo)
+        }
+    }
+
+    // ============ Family API Routes (factory-generated) ============
+    for (let fi = 0; fi < familyRouters.length; fi++) {
+        const familyResult = familyRouters[fi](method, path, query, body, reqInfo)
+        if (familyResult !== null) {
+            return familyResult
+        }
+    }
+
+    // GET /api/status
+    if (method === 'GET' && (path === '/api/status' || path === '/')) {
+        return {
+            success: true,
+            message: 'Server is running',
+            request: reqInfo,
+            data: {
+                status: 'running',
+                version: load(28).version,
+                starumlVersion: app.version,
+                allowedExportFormats: VALID_EXPORT_FORMATS,
+                allowedColumnTypes: ALLOWED_COLUMN_TYPES,
+                allowedTagKinds: TAG_KIND_LABELS,
+                allowedMessageSorts: VALID_MESSAGE_SORTS,
+                allowedInteractionOperators: VALID_INTERACTION_OPERATORS,
+                allowedDiagramTypes: ALLOWED_DIAGRAM_TYPES,
+                allowedNodeTypes: ALLOWED_NODE_TYPES,
+                allowedRelationTypes: ALLOWED_RELATION_TYPES,
+                allowedChildTypes: ALLOWED_CHILD_TYPES,
+                allowedShapeTypes: ALLOWED_SHAPE_TYPES,
+                allowedAlignmentActions: VALID_ALIGNMENT_ACTIONS,
+                allowedMermaidTypes: VALID_MERMAID_TYPES,
+                allowedGeneratorTypes: VALID_GENERATOR_TYPES,
+                allowedMessageTypes: VALID_MESSAGE_TYPES,
+                endpoints: [
+                    'GET  /api/status',
+                    'GET  /api/erd/diagrams',
+                    'POST /api/erd/diagrams',
+                    'GET  /api/erd/diagrams/:id',
+                    'PUT  /api/erd/diagrams/:id',
+                    'DELETE /api/erd/diagrams/:id',
+                    'GET  /api/erd/data-models',
+                    'POST /api/erd/data-models',
+                    'GET  /api/erd/data-models/:id',
+                    'PUT  /api/erd/data-models/:id',
+                    'DELETE /api/erd/data-models/:id',
+                    'GET  /api/erd/entities',
+                    'POST /api/erd/entities',
+                    'GET  /api/erd/entities/:id',
+                    'PUT  /api/erd/entities/:id',
+                    'DELETE /api/erd/entities/:id',
+                    'GET  /api/erd/entities/:id/columns',
+                    'POST /api/erd/entities/:id/columns',
+                    'GET  /api/erd/columns/:id',
+                    'PUT  /api/erd/columns/:id',
+                    'DELETE /api/erd/columns/:id',
+                    'GET  /api/elements/:id/tags',
+                    'POST /api/elements/:id/tags',
+                    'GET  /api/tags/:id',
+                    'PUT  /api/tags/:id',
+                    'DELETE /api/tags/:id',
+                    'GET  /api/erd/entities/:id/sequences',
+                    'POST /api/erd/entities/:id/sequences',
+                    'GET  /api/erd/sequences/:id',
+                    'PUT  /api/erd/sequences/:id',
+                    'DELETE /api/erd/sequences/:id',
+                    'GET  /api/erd/entities/:id/indexes',
+                    'POST /api/erd/entities/:id/indexes',
+                    'GET  /api/erd/indexes/:id',
+                    'PUT  /api/erd/indexes/:id',
+                    'DELETE /api/erd/indexes/:id',
+                    'GET  /api/erd/relationships',
+                    'POST /api/erd/relationships',
+                    'GET  /api/erd/relationships/:id',
+                    'PUT  /api/erd/relationships/:id',
+                    'DELETE /api/erd/relationships/:id',
+                    'GET  /api/elements/:id',
+                    'PUT  /api/elements/:id',
+                    'DELETE /api/elements/:id',
+                    'GET  /api/elements/:id/relationships',
+                    'GET  /api/elements/:id/views',
+                    'PUT  /api/elements/:id/relocate',
+                    'GET  /api/diagrams',
+                    'POST /api/diagrams',
+                    'GET  /api/diagrams/:id',
+                    'PUT  /api/diagrams/:id',
+                    'DELETE /api/diagrams/:id',
+                    'GET  /api/diagrams/:id/elements',
+                    'POST /api/diagrams/:id/elements',
+                    'POST /api/diagrams/:id/relations',
+                    'POST /api/diagrams/:id/export',
+                    'POST /api/diagrams/:id/layout',
+                    'POST /api/diagrams/:id/create-view-of',
+                    'POST /api/diagrams/:id/link-object',
+                    'POST /api/diagrams/:id/open',
+                    'PUT  /api/diagrams/:id/zoom',
+                    'GET  /api/diagrams/:id/notes',
+                    'POST /api/diagrams/:id/notes',
+                    'GET  /api/notes/:id',
+                    'PUT  /api/notes/:id',
+                    'DELETE /api/notes/:id',
+                    'GET  /api/diagrams/:id/note-links',
+                    'POST /api/diagrams/:id/note-links',
+                    'DELETE /api/note-links/:id',
+                    'GET  /api/diagrams/:id/free-lines',
+                    'POST /api/diagrams/:id/free-lines',
+                    'DELETE /api/free-lines/:id',
+                    'GET  /api/diagrams/:id/shapes',
+                    'POST /api/diagrams/:id/shapes',
+                    'GET  /api/shapes/:id',
+                    'PUT  /api/shapes/:id',
+                    'DELETE /api/shapes/:id',
+                    'GET  /api/diagrams/:id/views',
+                    'PUT  /api/views/:id',
+                    'PUT  /api/views/:id/style',
+                    'PUT  /api/views/:id/reconnect',
+                    'POST /api/elements/:id/children',
+                    'POST /api/erd/postgresql/ddl',
+                    'POST /api/project/save',
+                    'POST /api/project/open',
+                    'POST /api/project/import',
+                    'POST /api/project/new',
+                    'POST /api/project/close',
+                    'POST /api/project/export',
+                    'POST /api/project/export-all',
+                    'POST /api/project/export-doc',
+                    'POST /api/validate',
+                    'POST /api/undo',
+                    'POST /api/redo',
+                    'GET  /api/search',
+                    'POST /api/views/align',
+                    'POST /api/mermaid/import',
+                    'POST /api/diagrams/generate',
+                    'PUT  /api/elements/:id/reorder',
+                    'GET  /api/seq/interactions',
+                    'POST /api/seq/interactions',
+                    'GET  /api/seq/interactions/:id',
+                    'PUT  /api/seq/interactions/:id',
+                    'DELETE /api/seq/interactions/:id',
+                    'GET  /api/seq/diagrams',
+                    'POST /api/seq/diagrams',
+                    'GET  /api/seq/diagrams/:id',
+                    'PUT  /api/seq/diagrams/:id',
+                    'DELETE /api/seq/diagrams/:id',
+                    'GET  /api/seq/interactions/:id/lifelines',
+                    'POST /api/seq/interactions/:id/lifelines',
+                    'GET  /api/seq/lifelines/:id',
+                    'PUT  /api/seq/lifelines/:id',
+                    'DELETE /api/seq/lifelines/:id',
+                    'GET  /api/seq/interactions/:id/messages',
+                    'POST /api/seq/interactions/:id/messages',
+                    'GET  /api/seq/messages/:id',
+                    'PUT  /api/seq/messages/:id',
+                    'DELETE /api/seq/messages/:id',
+                    'GET  /api/seq/interactions/:id/combined-fragments',
+                    'POST /api/seq/interactions/:id/combined-fragments',
+                    'GET  /api/seq/combined-fragments/:id',
+                    'PUT  /api/seq/combined-fragments/:id',
+                    'DELETE /api/seq/combined-fragments/:id',
+                    'GET  /api/seq/combined-fragments/:id/operands',
+                    'POST /api/seq/combined-fragments/:id/operands',
+                    'GET  /api/seq/operands/:id',
+                    'PUT  /api/seq/operands/:id',
+                    'DELETE /api/seq/operands/:id',
+                    'GET  /api/seq/interactions/:id/state-invariants',
+                    'POST /api/seq/interactions/:id/state-invariants',
+                    'GET  /api/seq/state-invariants/:id',
+                    'PUT  /api/seq/state-invariants/:id',
+                    'DELETE /api/seq/state-invariants/:id',
+                    'GET  /api/seq/interactions/:id/interaction-uses',
+                    'POST /api/seq/interactions/:id/interaction-uses',
+                    'GET  /api/seq/interaction-uses/:id',
+                    'PUT  /api/seq/interaction-uses/:id',
+                    'DELETE /api/seq/interaction-uses/:id'
+                ].concat(familyEndpoints)
+            }
+        }
+    }
+
+    return { success: false, error: 'Not found: ' + method + ' ' + path, request: reqInfo }
+}
+
+exports.route = route
+
+},
+function(module, exports) {
+/**
+ * PostgreSQL DDL Generator for StarUML Controller
+ *
+ * Generates PostgreSQL-compatible DDL from ERD models.
+ * Based on the staruml-postgresql extension's DDL generation logic.
+ */
+
+const SEQUENCE_PREFIX = 'sequence#'
+const INDEX_PREFIX = 'index#'
+const CONSTRAINT_PREFIX = 'constraint'
+
+// PostgreSQL type mapping based on staruml-postgresql extension
+const PG_TYPE_MAP = {
+    'CHAR': { pgType: 'char', hasLength: true },
+    'VARCHAR': { pgType: 'varchar', hasLength: true },
+    'TEXT': { pgType: 'text', hasLength: false },
+    'CLOB': { pgType: 'text', hasLength: false },
+    'BOOLEAN': { pgType: 'boolean', hasLength: false },
+    'SMALLINT': { pgType: 'smallint', hasLength: false, serial: 'smallserial' },
+    'INTEGER': { pgType: 'integer', hasLength: false, serial: 'serial' },
+    'INT': { pgType: 'integer', hasLength: false, serial: 'serial' },
+    'BIGINT': { pgType: 'bigint', hasLength: false, serial: 'bigserial' },
+    'TINYINT': { pgType: 'smallint', hasLength: false },
+    'FLOAT': { pgType: 'real', hasLength: false },
+    'DOUBLE': { pgType: 'double precision', hasLength: false },
+    'REAL': { pgType: 'real', hasLength: false },
+    'DECIMAL': { pgType: 'numeric', hasLength: true },
+    'NUMERIC': { pgType: 'numeric', hasLength: true },
+    'DATE': { pgType: 'date', hasLength: false },
+    'TIME': { pgType: 'time without time zone', hasLength: false },
+    'DATETIME': { pgType: 'timestamp with time zone', hasLength: false },
+    'TIMESTAMP': { pgType: 'timestamp without time zone', hasLength: false },
+    'TIMESTAMPTZ': { pgType: 'timestamp with time zone', hasLength: false },
+    'TEXT[]': { pgType: 'text[]', hasLength: false },
+    'CHAR(2)[]': { pgType: 'char(2)[]', hasLength: false },
+    'INT4RANGE': { pgType: 'int4range', hasLength: false },
+    'DATERANGE': { pgType: 'daterange', hasLength: false },
+    'INT8RANGE': { pgType: 'int8range', hasLength: false },
+    'BLOB': { pgType: 'bytea', hasLength: false },
+    'BINARY': { pgType: 'bytea', hasLength: false },
+    'VARBINARY': { pgType: 'bytea', hasLength: false },
+    'UUID': { pgType: 'uuid', hasLength: false },
+    'JSON': { pgType: 'json', hasLength: false },
+    'JSONB': { pgType: 'jsonb', hasLength: false },
+    'XML': { pgType: 'xml', hasLength: false },
+    'SERIAL': { pgType: 'serial', hasLength: false },
+    'BIGSERIAL': { pgType: 'bigserial', hasLength: false }
+}
+
+// ============================================================
+// Helpers
+// ============================================================
+
+/**
+ * Get tag value by name from an element (case-insensitive).
+ */
+function getTagValue(elem, tagName) {
+    const tags = elem.tags || []
+    const lower = tagName.toLowerCase()
+    for (let i = 0; i < tags.length; i++) {
+        if (tags[i].name && tags[i].name.toLowerCase() === lower) {
+            return tags[i].value
+        }
+    }
+    return null
+}
+
+/**
+ * Get the table name for an entity.
+ * Uses 'table' tag if present, otherwise the entity name (spaces replaced with underscores).
+ */
+function getTableName(entity) {
+    const tagValue = getTagValue(entity, 'table')
+    if (tagValue) {
+        return tagValue
+    }
+    return entity.name.replace(/ /g, '_')
+}
+
+/**
+ * Get the column name.
+ * Uses 'column' tag if present, otherwise the column name (spaces replaced with underscores).
+ */
+function getColumnName(col) {
+    const tagValue = getTagValue(col, 'column')
+    if (tagValue) {
+        return tagValue
+    }
+    return col.name.replace(/ /g, '_')
+}
+
+/**
+ * Get the schema name for a data model.
+ * Uses 'schema' tag if present, defaults to 'public'.
+ */
+function getSchemaName(dataModel) {
+    const tagValue = getTagValue(dataModel, 'schema')
+    if (tagValue) {
+        return tagValue
+    }
+    return 'public'
+}
+
+/**
+ * Get the default value for a column from 'default' tag.
+ */
+function getDefaultValue(col) {
+    return getTagValue(col, 'default')
+}
+
+/**
+ * Map a StarUML column type to PostgreSQL type.
+ * Supports auto-increment via length === '-1' (serial override).
+ */
+function mapColumnType(col) {
+    const upperType = (col.type || 'VARCHAR').toUpperCase()
+    const mapping = PG_TYPE_MAP[upperType]
+    if (!mapping) {
+        return col.type || 'varchar'
+    }
+
+    // Auto-increment: length == -1 triggers serial override
+    if (mapping.serial && (col.length === '-1' || col.length === -1)) {
+        return mapping.serial
+    }
+
+    let pgType = mapping.pgType
+    if (mapping.hasLength && col.length && col.length !== '' && col.length !== '-1') {
+        pgType += '(' + col.length + ')'
+    }
+    return pgType
+}
+
+/**
+ * Escape a string for use in SQL single-quoted literals.
+ */
+function escapeComment(str) {
+    if (!str) {
+        return ''
+    }
+    return str.replace(/\\/g, '\\\\').replace(/'/g, "''")
+}
+
+/**
+ * Ensure a SQL statement ends with a semicolon.
+ */
+function ensureSemicolon(stmt) {
+    const trimmed = stmt.trim()
+    if (trimmed.charAt(trimmed.length - 1) === ';') {
+        return trimmed
+    }
+    return trimmed + ';'
+}
+
+function isSequenceTag(tag) {
+    return tag && tag.name && tag.name.indexOf(SEQUENCE_PREFIX) === 0
+}
+
+function isIndexTag(tag) {
+    return tag && tag.name && tag.name.indexOf(INDEX_PREFIX) === 0
+}
+
+function isConstraintTag(tag) {
+    return tag && tag.name && tag.name.indexOf(CONSTRAINT_PREFIX) === 0
+}
+
+/**
+ * Build a schema-qualified name (always includes schema prefix).
+ */
+function qualifiedName(schema, name) {
+    return schema + '.' + name
+}
+
+// ============================================================
+// DDL Generation
+// ============================================================
+
+/**
+ * Generate PostgreSQL DDL as text. Nothing is written to disk.
+ *
+ * @param {string} fileName - Name of the file the caller will save. "*_create.sql" emits
+ *   only CREATE statements, "*_drop.sql" only DROP statements, anything else both.
+ * @param {string|null} dataModelId - Optional: generate only for this data model
+ * @returns {string}
+ */
+function generate(fileName, dataModelId) {
+    const createOnly = /_create\.sql$/i.test(fileName)
+    const dropOnly = /_drop\.sql$/i.test(fileName)
+    const lines = []
+    lines.push('-- PostgreSQL DDL')
+    lines.push('-- Generated by StarUML Controller')
+    lines.push('-- Date: ' + new Date().toLocaleString())
+    lines.push('')
+
+    let dataModels = app.repository.select('@ERDDataModel')
+    if (dataModelId) {
+        dataModels = dataModels.filter(function (dm) {
+            return dm._id === dataModelId
+        })
+    }
+
+    if (dataModels.length === 0) {
+        lines.push('-- No data models found')
+        return lines.join('\n')
+    }
+
+    const allSchemas = []
+    const allDropSequences = []
+    const allSequences = []
+    const allDrops = []
+    const allCreates = []
+    const allUniques = []
+    const allForeignKeys = []
+    const allFkIndexes = []
+    const allIndexes = []
+    const allComments = []
+
+    for (let dm = 0; dm < dataModels.length; dm++) {
+        const dataModel = dataModels[dm]
+        const schema = getSchemaName(dataModel)
+
+        const entities = app.repository.select('@ERDEntity').filter(function (e) {
+            return e._parent && e._parent._id === dataModel._id
+        })
+
+        if (entities.length === 0) {
+            continue
+        }
+
+        // Schema creation
+        if (schema !== 'public') {
+            allSchemas.push('CREATE SCHEMA IF NOT EXISTS ' + schema + ';')
+        }
+
+        // Collect sequences from entity tags
+        for (let e = 0; e < entities.length; e++) {
+            const tags = entities[e].tags || []
+            for (let t = 0; t < tags.length; t++) {
+                if (isSequenceTag(tags[t]) && tags[t].value) {
+                    let seqStmt = tags[t].value
+                    // Extract sequence name for DROP SEQUENCE
+                    const seqMatch = seqStmt.match(/CREATE\s+SEQUENCE\s+(?:IF NOT EXISTS\s+)?(\S+)/i)
+                    if (seqMatch) {
+                        let seqName = seqMatch[1]
+                        if (schema !== 'public' && seqName.indexOf('.') === -1) {
+                            seqName = schema + '.' + seqName
+                        } else if (schema === 'public' && seqName.indexOf('.') === -1) {
+                            seqName = 'public.' + seqName
+                        }
+                        allDropSequences.push('DROP SEQUENCE IF EXISTS ' + seqName + ' CASCADE;')
+                    }
+                    // Always add schema prefix to CREATE SEQUENCE (consistent with CREATE TABLE etc.)
+                    if (seqMatch && seqMatch[1].indexOf('.') === -1) {
+                        seqStmt = seqStmt.replace(/CREATE\s+SEQUENCE(\s+(?:IF NOT EXISTS\s+)?)/i, 'CREATE SEQUENCE$1' + schema + '.')
+                    }
+                    allSequences.push(ensureSemicolon(seqStmt))
+                }
+            }
+        }
+
+        // DROP TABLE statements (reverse order for dependency)
+        for (let e = entities.length - 1; e >= 0; e--) {
+            const fullName = qualifiedName(schema, getTableName(entities[e]))
+            allDrops.push('DROP TABLE IF EXISTS ' + fullName + ' CASCADE;')
+        }
+
+        // CREATE TABLE statements
+        for (let e = 0; e < entities.length; e++) {
+            const entity = entities[e]
+            const tableName = getTableName(entity)
+            const fullTableName = qualifiedName(schema, tableName)
+            const columns = entity.columns || []
+            const pkColumns = []
+
+            const tableLines = []
+            tableLines.push('CREATE TABLE ' + fullTableName + ' (')
+
+            const colDefs = []
+            for (let c = 0; c < columns.length; c++) {
+                const col = columns[c]
+                const colName = getColumnName(col)
+                const pgType = mapColumnType(col)
+                let colDef = '    ' + colName + ' ' + pgType
+
+                // NOT NULL for primary keys or non-nullable columns
+                if (col.primaryKey || !col.nullable) {
+                    colDef += ' NOT NULL'
+                }
+
+                // DEFAULT value (skip for serial types which have their own default)
+                if (pgType.indexOf('serial') === -1) {
+                    const defaultVal = getDefaultValue(col)
+                    if (defaultVal !== null) {
+                        colDef += ' DEFAULT ' + defaultVal
+                    }
+                }
+
+                const checkExpression = getTagValue(col, 'check')
+                if (checkExpression !== null) {
+                    colDef += ' CHECK (' + checkExpression + ')'
+                }
+
+                if (col.primaryKey) {
+                    pkColumns.push(colName)
+                }
+
+                // Collect UNIQUE constraints
+                if (col.unique) {
+                    allUniques.push({
+                        table: fullTableName,
+                        column: colName
+                    })
+                }
+
+                // Collect FOREIGN KEY constraints from referenceTo.
+                if (col.referenceTo && col.referenceTo._parent) {
+                    const refEntity = col.referenceTo._parent
+                    const refTableName = getTableName(refEntity)
+                    const refColName = getColumnName(col.referenceTo)
+                    // Determine schema of the referenced entity's data model
+                    let refSchema = schema
+                    if (refEntity._parent && refEntity._parent instanceof type.ERDDataModel) {
+                        refSchema = getSchemaName(refEntity._parent)
+                    }
+                    const refFullTableName = qualifiedName(refSchema, refTableName)
+                    allForeignKeys.push({
+                        table: fullTableName,
+                        column: colName,
+                        refTable: refFullTableName,
+                        refColumn: refColName,
+                        constraintName: 'FK_' + tableName + '__' + colName
+                    })
+
+                }
+
+                // Keep StarUML's physical FK marker useful even while a target
+                // entity is not yet present in the model (incremental modeling).
+                if (col.foreignKey) {
+                    allFkIndexes.push('CREATE INDEX ON ' + fullTableName + '\n    (' + colName + ');')
+                }
+
+                colDefs.push(colDef)
+            }
+
+            // PRIMARY KEY constraint
+            if (pkColumns.length > 0) {
+                colDefs.push('    PRIMARY KEY (' + pkColumns.join(', ') + ')')
+            }
+
+            const tableTags = entity.tags || []
+            for (let t = 0; t < tableTags.length; t++) {
+                if (isConstraintTag(tableTags[t]) && tableTags[t].value) {
+                    colDefs.push('    ' + tableTags[t].value)
+                }
+            }
+
+            tableLines.push(colDefs.join(',\n'))
+            tableLines.push(');')
+            allCreates.push(tableLines.join('\n'))
+            allCreates.push('')
+
+            // Collect COMMENT ON TABLE
+            if (entity.documentation) {
+                allComments.push('COMMENT ON TABLE ' + fullTableName + " IS '" + escapeComment(entity.documentation) + "';")
+            }
+
+            // Collect COMMENT ON COLUMN
+            for (let c = 0; c < columns.length; c++) {
+                if (columns[c].documentation) {
+                    allComments.push('COMMENT ON COLUMN ' + fullTableName + '.' + getColumnName(columns[c]) + " IS '" + escapeComment(columns[c].documentation) + "';")
+                }
+            }
+
+            // Collect user-defined indexes from index# tags
+            const entityTags = entity.tags || []
+            for (let t = 0; t < entityTags.length; t++) {
+                if (isIndexTag(entityTags[t]) && entityTags[t].value) {
+                    let idxStmt = entityTags[t].value
+                    // Add schema prefix to table name in CREATE INDEX if not already qualified
+                    idxStmt = idxStmt.replace(/\bON\s+(?!public\.|[\w]+\.)(\w+)/i, 'ON ' + schema + '.$1')
+                    allIndexes.push(ensureSemicolon(idxStmt))
+                }
+            }
+        }
+    }
+
+    // ---- Assemble DDL ----
+
+    // Schema creation
+    if (!dropOnly && allSchemas.length > 0) {
+        lines.push('-- Schema')
+        for (let i = 0; i < allSchemas.length; i++) {
+            lines.push(allSchemas[i])
+        }
+        lines.push('')
+    }
+
+    // Drop sequences (manually created ones are not auto-dropped with tables)
+    if (!createOnly && allDropSequences.length > 0) {
+        lines.push('-- Drop sequences')
+        for (let i = 0; i < allDropSequences.length; i++) {
+            lines.push(allDropSequences[i])
+        }
+        lines.push('')
+    }
+
+    // Drop tables
+    if (!createOnly && allDrops.length > 0) {
+        lines.push('-- Drop tables')
+        for (let i = 0; i < allDrops.length; i++) {
+            lines.push(allDrops[i])
+        }
+        lines.push('')
+    }
+
+    // Sequences
+    if (!dropOnly && allSequences.length > 0) {
+        lines.push('-- Sequences')
+        for (let i = 0; i < allSequences.length; i++) {
+            lines.push(allSequences[i])
+        }
+        lines.push('')
+    }
+
+    // Create tables
+    if (!dropOnly && allCreates.length > 0) {
+        lines.push('-- Create tables')
+        for (let i = 0; i < allCreates.length; i++) {
+            lines.push(allCreates[i])
+        }
+    }
+
+    // Unique constraints
+    if (!dropOnly && allUniques.length > 0) {
+        lines.push('-- Unique constraints')
+        for (let i = 0; i < allUniques.length; i++) {
+            lines.push('ALTER TABLE ' + allUniques[i].table + ' ADD UNIQUE (' + allUniques[i].column + ');')
+        }
+        lines.push('')
+    }
+
+    // FK column indexes (anonymous)
+    if (!dropOnly && allFkIndexes.length > 0) {
+        lines.push('-- FK indexes')
+        for (let i = 0; i < allFkIndexes.length; i++) {
+            lines.push(allFkIndexes[i])
+        }
+        lines.push('')
+    }
+
+    // Foreign key constraints
+    if (!dropOnly && allForeignKeys.length > 0) {
+        lines.push('-- Foreign key constraints')
+        for (let i = 0; i < allForeignKeys.length; i++) {
+            const fk = allForeignKeys[i]
+            lines.push('ALTER TABLE ' + fk.table + ' ADD CONSTRAINT ' + fk.constraintName + ' FOREIGN KEY (' + fk.column + ') REFERENCES ' + fk.refTable + ' (' + fk.refColumn + ');')
+        }
+        lines.push('')
+    }
+
+    // Indexes
+    if (!dropOnly && allIndexes.length > 0) {
+        lines.push('-- Indexes')
+        for (let i = 0; i < allIndexes.length; i++) {
+            lines.push(allIndexes[i])
+        }
+        lines.push('')
+    }
+
+    // Comments
+    if (!dropOnly && allComments.length > 0) {
+        lines.push('-- Comments')
+        for (let i = 0; i < allComments.length; i++) {
+            lines.push(allComments[i])
+        }
+        lines.push('')
+    }
+
+    return lines.join('\n')
+}
+
+exports.generate = generate
+exports.PG_TYPE_MAP = PG_TYPE_MAP
+
+},
+function(module, exports) {
+/**
+ * CRUD Factory Engine
+ *
+ * Generates REST API handlers from a declarative family configuration.
+ * Each family config describes:
+ *   - prefix: URL prefix (e.g. 'class')
+ *   - diagrams.types: array of StarUML diagram types
+ *   - resources: array of node-type resources with optional children
+ *   - relations: array of edge-type resources
+ *
+ * For each resource, the factory generates:
+ *   GET    /api/{prefix}/{resource}          — list (filterable by diagramId)
+ *   POST   /api/{prefix}/{resource}          — create
+ *   GET    /api/{prefix}/{resource}/:id      — get one
+ *   PUT    /api/{prefix}/{resource}/:id      — update
+ *   DELETE /api/{prefix}/{resource}/:id      — delete
+ *
+ * For child resources:
+ *   GET    /api/{prefix}/{parent}/:id/{children}  — list children
+ *   POST   /api/{prefix}/{parent}/:id/{children}  — create child
+ */
+
+const h = load(3)
+
+// Toolbox type aliases: types that the GUI toolbox maps to a base type + model-init.
+// StarUML's toolbox "command-arg" overrides the factory id and sets model-init properties.
+// Without this mapping, createModelAndView fails because these alias types have no model class.
+const TOOLBOX_TYPE_ALIASES = {
+    'C4ContainerDatabase':   { id: 'C4Container', 'model-init': { kind: 'database' } },
+    'C4ContainerWebApp':     { id: 'C4Container', 'model-init': { kind: 'client-webapp' } },
+    'C4ContainerDesktopApp': { id: 'C4Container', 'model-init': { kind: 'desktop-app' } },
+    'C4ContainerMobileApp':  { id: 'C4Container', 'model-init': { kind: 'mobile-app' } }
+}
+
+// Auto-created container types that should be cleaned up when empty
+const AUTO_CONTAINER_TYPES = [
+    'UMLModel', 'UMLStateMachine', 'UMLActivity',
+    'UMLInteraction', 'UMLCollaboration',
+    'FCFlowchart', 'DFDDataFlowModel',
+    'BPMNProcess', 'BPMNCollaboration',
+    'C4Model',
+    'SysMLRequirement', 'SysMLBlock',
+    'WFWireframe',
+    'MMMindmap',
+    'AWSModel',
+    'AzureModel',
+    'GCPModel'
+]
+
+function isAutoContainer(elem) {
+    return elem && AUTO_CONTAINER_TYPES.indexOf(elem.constructor.name) !== -1
+}
+
+/**
+ * Parse a createFields entry.
+ * Supports two formats:
+ *   - String:  'guard'  →  { param: 'guard', prop: 'guard' }
+ *   - Object:  { param: 'pseudostateKind', prop: 'kind' }  →  as-is
+ */
+function parseFieldEntry(f) {
+    if (typeof f === 'string') return { param: f, prop: f }
+    return { param: f.param, prop: f.prop || f.param }
+}
+
+/**
+ * Propagate name to the linked UMLInteraction when the model is a UMLAction.
+ *
+ * In Interaction Overview Diagrams, the view displays the UMLInteraction's name,
+ * not the UMLAction's name. The link chain is:
+ *   Inline:  UMLAction.target → UMLSequenceDiagram → ._parent → UMLInteraction
+ *   Ref:     UMLAction.target → UMLInteractionUse  → .refersTo → UMLInteraction
+ */
+function propagateNameToChildInteraction(model, name) {
+    if (model.constructor.name !== 'UMLAction' || !model.target) return
+    const target = model.target
+    const targetType = target.constructor.name
+    let interaction = null
+    if (targetType === 'UMLSequenceDiagram' && target._parent &&
+        target._parent.constructor.name === 'UMLInteraction') {
+        interaction = target._parent
+    } else if (targetType === 'UMLInteractionUse' && target.refersTo &&
+        target.refersTo.constructor.name === 'UMLInteraction') {
+        interaction = target.refersTo
+    }
+    if (interaction) {
+        app.engine.setProperty(interaction, 'name', name)
+    }
+}
+
+// ============================================================
+// Serialization helpers
+// ============================================================
+
+/**
+ * Default serializer for a node element.
+ */
+function defaultSerializeNode(elem) {
+    if (!elem) return null
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    if (elem._parent) {
+        result._parentId = elem._parent._id
+    }
+    return result
+}
+
+/**
+ * Default serializer for a relation element.
+ */
+function defaultSerializeRelation(elem, config) {
+    if (!elem) return null
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    if (elem._parent) {
+        result._parentId = elem._parent._id
+    }
+
+    // source/target references
+    if (config && config.hasEnds && elem.end1 && elem.end2) {
+        result.end1 = serializeEnd(elem.end1, config.endFields)
+        result.end2 = serializeEnd(elem.end2, config.endFields)
+    } else {
+        // Generic source/target via ownedElements or known fields
+        if (elem.source) {
+            result.sourceId = elem.source._id || null
+            result.sourceName = elem.source.name || ''
+        }
+        if (elem.target) {
+            result.targetId = elem.target._id || null
+            result.targetName = elem.target.name || ''
+        }
+    }
+
+    return result
+}
+
+function serializeEnd(end, endFields) {
+    if (!end) return null
+    const result = {}
+    if (end.reference) {
+        result.reference = end.reference._id
+    }
+    const fields = endFields || ['name', 'navigable', 'aggregation', 'multiplicity']
+    fields.forEach(function (f) {
+        if (end[f] !== undefined) {
+            result[f] = end[f]
+        }
+    })
+    return result
+}
+
+/**
+ * Default serializer for a child element.
+ */
+function defaultSerializeChild(elem) {
+    if (!elem) return null
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    if (elem._parent) {
+        result._parentId = elem._parent._id
+    }
+    // Include common child-specific fields if present
+    if (elem.type !== undefined && typeof elem.type === 'string') {
+        result.type = elem.type
+    }
+    if (elem.defaultValue !== undefined) {
+        result.defaultValue = elem.defaultValue
+    }
+    if (elem.visibility !== undefined) {
+        result.visibility = elem.visibility
+    }
+    if (elem.isStatic !== undefined) {
+        result.isStatic = elem.isStatic
+    }
+    return result
+}
+
+// ============================================================
+// Handler generators
+// ============================================================
+
+/**
+ * Build all route handlers for a family config.
+ * Returns an array of { method, pattern, handler } objects.
+ */
+function createFamilyHandlers(config) {
+    const routes = []
+    const prefix = '/api/' + config.prefix
+
+    // --- Diagram routes ---
+    if (config.diagrams) {
+        routes.push({
+            method: 'GET',
+            pattern: prefix + '/diagrams',
+            handler: makeListDiagrams(config)
+        })
+        routes.push({
+            method: 'POST',
+            pattern: prefix + '/diagrams',
+            handler: makeCreateDiagram(config)
+        })
+        routes.push({
+            method: 'GET',
+            pattern: prefix + '/diagrams/:id',
+            handler: makeGetDiagram(config)
+        })
+        routes.push({
+            method: 'PUT',
+            pattern: prefix + '/diagrams/:id',
+            handler: makeUpdateDiagram(config)
+        })
+        routes.push({
+            method: 'DELETE',
+            pattern: prefix + '/diagrams/:id',
+            handler: makeDeleteDiagram(config)
+        })
+    }
+
+    // --- Resource routes (nodes) ---
+    if (config.resources) {
+        config.resources.forEach(function (res) {
+            routes.push({
+                method: 'GET',
+                pattern: prefix + '/' + res.name,
+                handler: makeListResource(config, res)
+            })
+            routes.push({
+                method: 'POST',
+                pattern: prefix + '/' + res.name,
+                handler: makeCreateResource(config, res)
+            })
+            routes.push({
+                method: 'GET',
+                pattern: prefix + '/' + res.name + '/:id',
+                handler: makeGetResource(config, res)
+            })
+            routes.push({
+                method: 'PUT',
+                pattern: prefix + '/' + res.name + '/:id',
+                handler: makeUpdateResource(config, res)
+            })
+            routes.push({
+                method: 'DELETE',
+                pattern: prefix + '/' + res.name + '/:id',
+                handler: makeDeleteResource(config, res)
+            })
+
+            // Child routes
+            if (res.children) {
+                res.children.forEach(function (child) {
+                    routes.push({
+                        method: 'GET',
+                        pattern: prefix + '/' + res.name + '/:id/' + child.name,
+                        handler: makeListChildren(config, res, child)
+                    })
+                    routes.push({
+                        method: 'POST',
+                        pattern: prefix + '/' + res.name + '/:id/' + child.name,
+                        handler: makeCreateChild(config, res, child)
+                    })
+                })
+            }
+        })
+    }
+
+    // --- Relation routes (edges) ---
+    if (config.relations) {
+        config.relations.forEach(function (rel) {
+            routes.push({
+                method: 'GET',
+                pattern: prefix + '/' + rel.name,
+                handler: makeListRelation(config, rel)
+            })
+            routes.push({
+                method: 'POST',
+                pattern: prefix + '/' + rel.name,
+                handler: makeCreateRelation(config, rel)
+            })
+            routes.push({
+                method: 'GET',
+                pattern: prefix + '/' + rel.name + '/:id',
+                handler: makeGetRelation(config, rel)
+            })
+            routes.push({
+                method: 'PUT',
+                pattern: prefix + '/' + rel.name + '/:id',
+                handler: makeUpdateRelation(config, rel)
+            })
+            routes.push({
+                method: 'DELETE',
+                pattern: prefix + '/' + rel.name + '/:id',
+                handler: makeDeleteRelation(config, rel)
+            })
+        })
+    }
+
+    return routes
+}
+
+// ============================================================
+// Diagram handlers
+// ============================================================
+
+function makeListDiagrams(config) {
+    return function (params, query, body, reqInfo) {
+        let diagrams = []
+        config.diagrams.types.forEach(function (t) {
+            const found = app.repository.select('@' + t)
+            diagrams = diagrams.concat(found)
+        })
+        return {
+            success: true,
+            message: 'Retrieved ' + diagrams.length + ' diagram(s)',
+            request: reqInfo,
+            data: diagrams.map(function (d) { return h.serializeGenericDiagramDetail(d) })
+        }
+    }
+}
+
+function makeCreateDiagram(config) {
+    const allowedFields = ['name', 'parentId']
+    // If multiple diagram types, allow 'type' field
+    if (config.diagrams.types.length > 1) {
+        allowedFields.push('type')
+    }
+    return function (params, query, body, reqInfo) {
+        const err = h.validate([
+            h.checkUnknownFields(body, allowedFields),
+            h.checkFieldType(body, 'name', 'string'),
+            h.checkFieldType(body, 'parentId', 'string'),
+            h.checkFieldType(body, 'type', 'string')
+        ])
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (body.name !== undefined) {
+            const nameErr = h.checkNonEmptyString(body, 'name')
+            if (nameErr) return h.validationError(nameErr, reqInfo, body)
+        }
+
+        // Determine diagram type
+        let diagramType
+        if (config.diagrams.types.length === 1) {
+            diagramType = config.diagrams.types[0]
+        } else if (body.type) {
+            if (config.diagrams.types.indexOf(body.type) === -1) {
+                return h.validationError(
+                    'Invalid diagram type "' + body.type + '". Allowed: ' + config.diagrams.types.join(', '),
+                    reqInfo, body
+                )
+            }
+            diagramType = body.type
+        } else {
+            diagramType = config.diagrams.types[0]
+        }
+
+        let parent
+        if (body.parentId) {
+            parent = h.findById(body.parentId)
+            if (!parent) return h.validationError('Parent not found: ' + body.parentId, reqInfo, body)
+        } else {
+            parent = app.project.getProject()
+            if (!parent) return h.validationError('No project found. Open a project first.', reqInfo, body)
+        }
+
+        try {
+            const diagram = app.factory.createDiagram({
+                id: diagramType,
+                parent: parent,
+                diagramInitializer: function (d) {
+                    if (body.name) {
+                        d.name = body.name
+                    }
+                }
+            })
+            if (!diagram) {
+                return { success: false, error: 'Failed to create diagram. StarUML factory returned null.', request: Object.assign({}, reqInfo, { body: body }) }
+            }
+            return {
+                success: true,
+                message: 'Created diagram "' + diagram.name + '" (' + diagramType + ')',
+                request: Object.assign({}, reqInfo, { body: body }),
+                data: h.serializeGenericDiagramDetail(diagram)
+            }
+        } catch (e) {
+            return { success: false, error: 'Failed to create diagram: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+    }
+}
+
+function makeGetDiagram(config) {
+    return function (params, query, body, reqInfo) {
+        const diagram = h.findById(params.id)
+        if (!diagram || !diagram.ownedViews) {
+            return { success: false, error: 'Diagram not found: ' + params.id, request: reqInfo }
+        }
+        // Verify it's one of this family's types
+        const typeName = diagram.constructor.name
+        if (config.diagrams.types.indexOf(typeName) === -1) {
+            return { success: false, error: 'Diagram not found: ' + params.id, request: reqInfo }
+        }
+        return {
+            success: true,
+            message: 'Retrieved diagram "' + (diagram.name || params.id) + '"',
+            request: reqInfo,
+            data: h.serializeGenericDiagramDetail(diagram)
+        }
+    }
+}
+
+function makeUpdateDiagram(config) {
+    return function (params, query, body, reqInfo) {
+        const err = h.validate([
+            h.checkUnknownFields(body, ['name']),
+            h.checkFieldType(body, 'name', 'string')
+        ])
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (Object.keys(body).length === 0) {
+            return h.validationError('At least one field must be provided. Allowed fields: name', reqInfo, body)
+        }
+
+        if (body.name !== undefined) {
+            const nameErr = h.checkNonEmptyString(body, 'name')
+            if (nameErr) return h.validationError(nameErr, reqInfo, body)
+        }
+
+        const diagram = h.findById(params.id)
+        if (!diagram || !diagram.ownedViews) {
+            return { success: false, error: 'Diagram not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        if (body.name !== undefined) {
+            app.engine.setProperty(diagram, 'name', body.name)
+        }
+
+        return {
+            success: true,
+            message: 'Updated diagram "' + diagram.name + '"',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: h.serializeGenericDiagramDetail(diagram)
+        }
+    }
+}
+
+function makeDeleteDiagram(config) {
+    return function (params, query, body, reqInfo) {
+        const diagram = h.findById(params.id)
+        if (!diagram || !diagram.ownedViews) {
+            return { success: false, error: 'Diagram not found: ' + params.id, request: reqInfo }
+        }
+        const name = diagram.name
+        const parent = diagram._parent
+        const viewsToDelete = diagram.ownedViews.slice()
+        const modelsToDelete = [diagram]
+        const modelIdSet = {}
+        modelIdSet[diagram._id] = true
+
+        viewsToDelete.forEach(function (view) {
+            if (view.model && view.model._id && !modelIdSet[view.model._id]) {
+                const viewsOfModel = app.repository.getViewsOf(view.model) || []
+                const viewsOnOtherDiagrams = viewsOfModel.filter(function (v) {
+                    return v._parent && v._parent._id !== diagram._id
+                })
+                if (viewsOnOtherDiagrams.length === 0) {
+                    modelIdSet[view.model._id] = true
+                    modelsToDelete.push(view.model)
+                }
+            }
+        })
+
+        if (parent && parent._parent && isAutoContainer(parent)) {
+            let container = parent
+            while (container && container._parent && isAutoContainer(container)) {
+                if (!modelIdSet[container._id]) {
+                    const otherChildren = (container.ownedElements || []).filter(function (child) {
+                        return !modelIdSet[child._id]
+                    })
+                    if (otherChildren.length === 0) {
+                        modelIdSet[container._id] = true
+                        modelsToDelete.push(container)
+                    } else {
+                        break
+                    }
+                }
+                container = container._parent
+            }
+        }
+
+        app.engine.deleteElements(modelsToDelete, viewsToDelete)
+
+        return {
+            success: true,
+            message: 'Deleted diagram "' + name + '"',
+            request: reqInfo,
+            data: { deleted: params.id, name: name }
+        }
+    }
+}
+
+// ============================================================
+// Resource (node) handlers
+// ============================================================
+
+function makeListResource(config, res) {
+    const listTypes = res.modelTypes || res.types
+    return function (params, query, body, reqInfo) {
+        let elements = []
+        const seenIds = {}
+        listTypes.forEach(function (t) {
+            const found = app.repository.select('@' + t)
+            found.forEach(function (e) {
+                if (!seenIds[e._id]) {
+                    seenIds[e._id] = true
+                    elements.push(e)
+                }
+            })
+        })
+
+        // Filter by diagramId if provided
+        if (query && query.diagramId) {
+            const diagram = h.findById(query.diagramId)
+            if (!diagram || !diagram.ownedViews) {
+                return { success: false, error: 'Diagram not found: ' + query.diagramId, request: reqInfo }
+            }
+            const modelIdsOnDiagram = {}
+            diagram.ownedViews.forEach(function (v) {
+                if (v.model) {
+                    modelIdsOnDiagram[v.model._id] = true
+                }
+            })
+            elements = elements.filter(function (e) {
+                return modelIdsOnDiagram[e._id]
+            })
+        }
+
+        const serializer = res.serialize || defaultSerializeNode
+        return {
+            success: true,
+            message: 'Retrieved ' + elements.length + ' ' + res.name,
+            request: reqInfo,
+            data: elements.map(function (e) { return serializer(e) })
+        }
+    }
+}
+
+function makeCreateResource(config, res) {
+    const allowedFields = ['diagramId', 'name', 'x1', 'y1', 'x2', 'y2', 'tailViewId', 'lineColor', 'fillColor', 'fontColor']
+    // If multiple types, allow 'type' field
+    if (res.types.length > 1) {
+        allowedFields.push('type')
+    }
+    // Add extra create fields from config
+    if (res.createFields) {
+        res.createFields.forEach(function (f) {
+            const entry = parseFieldEntry(f)
+            if (allowedFields.indexOf(entry.param) === -1) allowedFields.push(entry.param)
+        })
+    }
+
+    return function (params, query, body, reqInfo) {
+        const checks = [
+            h.checkUnknownFields(body, allowedFields),
+            h.checkFieldType(body, 'diagramId', 'string'),
+            h.checkFieldType(body, 'name', 'string'),
+            h.checkFieldType(body, 'x1', 'number'),
+            h.checkFieldType(body, 'y1', 'number'),
+            h.checkFieldType(body, 'x2', 'number'),
+            h.checkFieldType(body, 'y2', 'number'),
+            h.checkFieldType(body, 'type', 'string'),
+            h.checkFieldType(body, 'tailViewId', 'string')
+        ]
+        const err = h.validate(checks)
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (!body.diagramId) {
+            return h.validationError('Field "diagramId" is required', reqInfo, body)
+        }
+
+        const diagram = h.findById(body.diagramId)
+        if (!diagram || !diagram.ownedViews) {
+            return { success: false, error: 'Diagram not found: ' + body.diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        // Determine element type
+        let elemType
+        if (res.types.length === 1) {
+            elemType = res.types[0]
+        } else if (body.type) {
+            if (res.types.indexOf(body.type) === -1) {
+                return h.validationError(
+                    'Invalid type "' + body.type + '". Allowed: ' + res.types.join(', '),
+                    reqInfo, body
+                )
+            }
+            elemType = body.type
+        } else {
+            elemType = res.types[0]
+        }
+
+        let parent = diagram._parent
+        if (!parent) {
+            return h.validationError('Diagram has no parent model', Object.assign({}, reqInfo, { body: body }))
+        }
+
+        // Some factory functions (e.g. SysMLConstraintParameter's parameterFn) expect
+        // the diagram itself as parent, not diagram._parent. The factory function
+        // internally resolves the actual parent from the diagram.
+        if (res.diagramAsParent && res.diagramAsParent.indexOf(elemType) !== -1) {
+            parent = diagram
+        }
+
+        // Apply toolbox type alias mapping (e.g. C4ContainerDatabase → C4Container + kind)
+        const alias = TOOLBOX_TYPE_ALIASES[elemType]
+        const factoryId = alias ? alias.id : elemType
+
+        const available = app.factory.getModelAndViewIds()
+        if (!available.includes(factoryId)) {
+            return h.validationError('Type "' + elemType + '" cannot be created on this StarUML version', reqInfo, body)
+        }
+
+        const x1 = body.x1 !== undefined ? body.x1 : 100
+        const y1 = body.y1 !== undefined ? body.y1 : 100
+        const x2 = body.x2 !== undefined ? body.x2 : 200
+        const y2 = body.y2 !== undefined ? body.y2 : 180
+
+        const factoryOpts = {
+            id: factoryId,
+            parent: parent,
+            diagram: diagram,
+            x1: x1, y1: y1, x2: x2, y2: y2
+        }
+        if (alias && alias['model-init']) {
+            factoryOpts['model-init'] = alias['model-init']
+        }
+
+        // Resolve tailViewId to a view reference (for elements that must be placed inside a container view)
+        if (body.tailViewId) {
+            const tailView = h.findViewOnDiagramByAnyId(diagram, body.tailViewId)
+            if (!tailView) {
+                return h.validationError('View not found on diagram: ' + body.tailViewId, reqInfo, body)
+            }
+            factoryOpts.tailView = tailView
+            if (tailView.model) {
+                factoryOpts.tailModel = tailView.model
+                // Frame views (UMLFrameView, UMLTimingFrameView, etc.) have model pointing
+                // to the diagram itself. The parent should be diagram._parent (the owning
+                // Interaction/Block/etc.), not the diagram.
+                if (tailView.model === diagram && diagram._parent) {
+                    factoryOpts.parent = diagram._parent
+                } else {
+                    factoryOpts.parent = tailView.model
+                }
+            }
+        }
+
+        // Auto-attach to timing frame when creating elements on a UMLTimingDiagram
+        // without an explicit tailViewId. The StarUML factory requires lifelines to be
+        // placed inside the UMLTimingFrameView.
+        if (!body.tailViewId && diagram.constructor.name === 'UMLTimingDiagram') {
+            const frameView = diagram.ownedViews.filter(function (v) {
+                return v.constructor.name === 'UMLTimingFrameView'
+            })[0]
+            if (frameView) {
+                factoryOpts.tailView = frameView
+                factoryOpts.tailModel = frameView.model
+                factoryOpts.parent = diagram._parent
+            }
+        }
+
+        // Some factory functions (e.g. UMLTimeSegment) access options.editor.canvas.
+        // Provide the current diagram editor if available.
+        const editor = app.diagrams ? app.diagrams.getEditor() : null
+        if (editor) {
+            factoryOpts.editor = editor
+        }
+
+        try {
+            const view = app.factory.createModelAndView(factoryOpts)
+            const model = view.model || view
+
+            if (body.name && model && typeof model._id === 'string') {
+                app.engine.setProperty(model, 'name', body.name)
+                // Propagate name to child UMLInteraction (used by Interaction Overview Diagram).
+                // StarUML creates UMLAction + child UMLInteraction; the view displays the child's name.
+                propagateNameToChildInteraction(model, body.name)
+            }
+
+            // Apply extra fields via setProperty
+            if (res.createFields) {
+                res.createFields.forEach(function (f) {
+                    const entry = parseFieldEntry(f)
+                    if (body[entry.param] !== undefined && entry.param !== 'name' && entry.param !== 'diagramId' && entry.param !== 'type' && entry.param !== 'tailViewId') {
+                        if (model && typeof model._id === 'string') {
+                            app.engine.setProperty(model, entry.prop, body[entry.param])
+                        }
+                    }
+                })
+            }
+
+            // Apply style properties to the view (not the model)
+            const styleProps = ['lineColor', 'fillColor', 'fontColor']
+            styleProps.forEach(function (prop) {
+                if (body[prop] !== undefined) {
+                    app.engine.setProperty(view, prop, body[prop])
+                }
+            })
+
+            // Auto-expand frame to contain newly created element
+            h.autoExpandFrame(diagram)
+
+            const serializer = res.serialize || defaultSerializeNode
+            return {
+                success: true,
+                message: 'Created ' + res.name.replace(/-/g, ' ') + ' "' + (model ? model.name || elemType : elemType) + '"',
+                request: Object.assign({}, reqInfo, { body: body }),
+                data: serializer(model)
+            }
+        } catch (e) {
+            return { success: false, error: 'Failed to create element: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+    }
+}
+
+function makeGetResource(config, res) {
+    const checkTypes = res.modelTypes || res.types
+    return function (params, query, body, reqInfo) {
+        const elem = h.findById(params.id)
+        if (!elem) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+        // Verify type
+        if (checkTypes.indexOf(elem.constructor.name) === -1) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+        const serializer = res.serialize || defaultSerializeNode
+        return {
+            success: true,
+            message: 'Retrieved ' + res.name.replace(/-/g, ' ') + ' "' + (elem.name || params.id) + '"',
+            request: reqInfo,
+            data: serializer(elem)
+        }
+    }
+}
+
+function resolveFieldDef(f) {
+    if (typeof f === 'string') return { name: f, type: 'string', prop: f }
+    return { name: f.name, type: f.type || 'string', prop: f.prop || f.name }
+}
+
+function makeUpdateResource(config, res) {
+    const updateFields = res.updateFields || ['name', 'documentation']
+    const fieldDefs = updateFields.map(resolveFieldDef)
+    const fieldNames = fieldDefs.map(function (d) { return d.name })
+    const checkTypes = res.modelTypes || res.types
+    return function (params, query, body, reqInfo) {
+        const checks = [h.checkUnknownFields(body, fieldNames)]
+        fieldDefs.forEach(function (d) {
+            checks.push(h.checkFieldType(body, d.name, d.type))
+        })
+        const err = h.validate(checks)
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (Object.keys(body).length === 0) {
+            return h.validationError('At least one field must be provided. Allowed fields: ' + fieldNames.join(', '), reqInfo, body)
+        }
+
+        if (body.name !== undefined) {
+            const nameErr = h.checkNonEmptyString(body, 'name')
+            if (nameErr) return h.validationError(nameErr, reqInfo, body)
+        }
+
+        const elem = h.findById(params.id)
+        if (!elem) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        if (checkTypes.indexOf(elem.constructor.name) === -1) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        const updated = []
+        fieldDefs.forEach(function (d) {
+            if (body[d.name] !== undefined) {
+                app.engine.setProperty(elem, d.prop, body[d.name])
+                updated.push(d.name)
+                // Propagate name to child UMLInteraction (used by Interaction Overview Diagram)
+                if (d.prop === 'name') {
+                    propagateNameToChildInteraction(elem, body[d.name])
+                }
+            }
+        })
+
+        const serializer = res.serialize || defaultSerializeNode
+        return {
+            success: true,
+            message: 'Updated ' + res.name.replace(/-/g, ' ') + ' "' + (elem.name || params.id) + '" (fields: ' + updated.join(', ') + ')',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: serializer(elem)
+        }
+    }
+}
+
+function makeDeleteResource(config, res) {
+    const checkTypes = res.modelTypes || res.types
+    return function (params, query, body, reqInfo) {
+        const elem = h.findById(params.id)
+        if (!elem) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+        if (checkTypes.indexOf(elem.constructor.name) === -1) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+
+        const name = elem.name || params.id
+
+        // Find associated views across all diagrams
+        const views = []
+        const allDiagrams = app.repository.select('@Diagram')
+        allDiagrams.forEach(function (d) {
+            if (d.ownedViews) {
+                d.ownedViews.forEach(function (v) {
+                    if (v.model && v.model._id === params.id) {
+                        views.push(v)
+                    }
+                })
+            }
+        })
+
+        app.engine.deleteElements([elem], views)
+        return {
+            success: true,
+            message: 'Deleted ' + res.name.replace(/-/g, ' ') + ' "' + name + '"',
+            request: reqInfo,
+            data: { deleted: params.id, name: name }
+        }
+    }
+}
+
+// ============================================================
+// Child handlers
+// ============================================================
+
+function makeListChildren(config, res, child) {
+    return function (params, query, body, reqInfo) {
+        const parent = h.findById(params.id)
+        if (!parent) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+        if (res.types.indexOf(parent.constructor.name) === -1) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+
+        const field = child.field
+        const children = parent[field] || []
+        const serializer = child.serialize || defaultSerializeChild
+        return {
+            success: true,
+            message: 'Retrieved ' + children.length + ' ' + child.name,
+            request: reqInfo,
+            data: children.map(function (c) { return serializer(c) })
+        }
+    }
+}
+
+function makeCreateChild(config, res, child) {
+    const allowedFields = ['name', 'diagramId']
+    if (child.createFields) {
+        child.createFields.forEach(function (f) {
+            const entry = parseFieldEntry(f)
+            if (allowedFields.indexOf(entry.param) === -1) allowedFields.push(entry.param)
+        })
+    }
+
+    return function (params, query, body, reqInfo) {
+        const err = h.validate([
+            h.checkUnknownFields(body, allowedFields),
+            h.checkFieldType(body, 'name', 'string'),
+            h.checkFieldType(body, 'diagramId', 'string')
+        ])
+        if (err) return h.validationError(err, reqInfo, body)
+
+        const parent = h.findById(params.id)
+        if (!parent) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+        if (res.types.indexOf(parent.constructor.name) === -1) {
+            return { success: false, error: res.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        try {
+            const options = {
+                id: child.type,
+                parent: parent,
+                field: child.field
+            }
+
+            let model = null
+            try {
+                model = app.factory.createModel(options)
+            } catch (_ignored) {
+                // Some types (e.g., SysMLOperation, SysMLFlowProperty) are not registered
+                // with createModel and throw "ModelType is not a constructor".
+                // Fall through to createModelAndView fallback below.
+            }
+
+            // Fallback to createModelAndView when createModel returns null or throws
+            // (e.g., UMLInputPin, UMLOutputPin, SysMLOperation, SysMLFlowProperty)
+            if (!model) {
+                let diagram = null
+                let parentView = null
+
+                if (body.diagramId) {
+                    diagram = h.findById(body.diagramId)
+                    if (diagram) {
+                        parentView = h.findViewOnDiagram(diagram, parent._id)
+                    }
+                }
+
+                // Auto-detect: find the first diagram that has a view of the parent
+                if (!diagram) {
+                    const allDiagrams = app.repository.select('@Diagram')
+                    for (let i = 0; i < allDiagrams.length; i++) {
+                        const d = allDiagrams[i]
+                        const v = h.findViewOnDiagram(d, parent._id)
+                        if (v) {
+                            diagram = d
+                            parentView = v
+                            break
+                        }
+                    }
+                }
+
+                if (!diagram) {
+                    return {
+                        success: false,
+                        error: 'Cannot create ' + child.name.replace(/-/g, ' ') + ': no diagram found with a view of the parent element. Specify diagramId or create the parent on a diagram first.',
+                        request: Object.assign({}, reqInfo, { body: body })
+                    }
+                }
+
+                const factoryOpts = {
+                    id: child.type,
+                    parent: parent,
+                    diagram: diagram
+                }
+
+                if (parentView) {
+                    factoryOpts.containerView = parentView
+                    factoryOpts.x1 = parentView.left
+                    factoryOpts.y1 = parentView.top
+                    factoryOpts.x2 = parentView.left + 20
+                    factoryOpts.y2 = parentView.top + 20
+                }
+
+                const view = app.factory.createModelAndView(factoryOpts)
+                if (!view) {
+                    return {
+                        success: false,
+                        error: 'Cannot create ' + child.name.replace(/-/g, ' ') + ': factory returned null for type "' + child.type + '". This type may not support createModelAndView.',
+                        request: Object.assign({}, reqInfo, { body: body })
+                    }
+                }
+                model = view.model || view
+            }
+
+            if (body.name && model) {
+                app.engine.setProperty(model, 'name', body.name)
+            }
+
+            // Apply extra fields
+            if (child.createFields) {
+                child.createFields.forEach(function (f) {
+                    const entry = parseFieldEntry(f)
+                    if (body[entry.param] !== undefined && entry.param !== 'name') {
+                        app.engine.setProperty(model, entry.prop, body[entry.param])
+                    }
+                })
+            }
+
+            const serializer = child.serialize || defaultSerializeChild
+            return {
+                success: true,
+                message: 'Created ' + child.name.replace(/-/g, ' ') + ' "' + (model.name || child.type) + '"',
+                request: Object.assign({}, reqInfo, { body: body }),
+                data: serializer(model)
+            }
+        } catch (e) {
+            return { success: false, error: 'Failed to create ' + child.name.replace(/-/g, ' ') + ': ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+    }
+}
+
+// ============================================================
+// Relation handlers
+// ============================================================
+
+function makeListRelation(config, rel) {
+    const listType = rel.modelType || rel.type
+    return function (params, query, body, reqInfo) {
+        const elements = app.repository.select('@' + listType)
+
+        let filtered = elements
+        // Filter by diagramId if provided
+        if (query && query.diagramId) {
+            const diagram = h.findById(query.diagramId)
+            if (!diagram || !diagram.ownedViews) {
+                return { success: false, error: 'Diagram not found: ' + query.diagramId, request: reqInfo }
+            }
+            const modelIdsOnDiagram = {}
+            diagram.ownedViews.forEach(function (v) {
+                if (v.model) {
+                    modelIdsOnDiagram[v.model._id] = true
+                }
+            })
+            filtered = elements.filter(function (e) {
+                return modelIdsOnDiagram[e._id]
+            })
+        }
+
+        const relSerializer = rel.serialize || function (e) { return defaultSerializeRelation(e, rel) }
+        return {
+            success: true,
+            message: 'Retrieved ' + filtered.length + ' ' + rel.name,
+            request: reqInfo,
+            data: filtered.map(function (e) { return relSerializer(e) })
+        }
+    }
+}
+
+function makeCreateRelation(config, rel) {
+    const allowedFields = ['diagramId', 'sourceId', 'targetId', 'name', 'x1', 'y1', 'x2', 'y2', 'lineColor', 'fillColor', 'fontColor']
+    // Add end1/end2 fields if applicable
+    if (rel.hasEnds) {
+        allowedFields.push('end1')
+        allowedFields.push('end2')
+    }
+    if (rel.createFields) {
+        rel.createFields.forEach(function (f) {
+            const entry = parseFieldEntry(f)
+            if (allowedFields.indexOf(entry.param) === -1) allowedFields.push(entry.param)
+        })
+    }
+
+    return function (params, query, body, reqInfo) {
+        const err = h.validate([
+            h.checkUnknownFields(body, allowedFields),
+            h.checkFieldType(body, 'diagramId', 'string'),
+            h.checkFieldType(body, 'sourceId', 'string'),
+            h.checkFieldType(body, 'targetId', 'string'),
+            h.checkFieldType(body, 'name', 'string')
+        ])
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (!body.diagramId) {
+            return h.validationError('Field "diagramId" is required', reqInfo, body)
+        }
+        if (!body.sourceId) {
+            return h.validationError('Field "sourceId" is required', reqInfo, body)
+        }
+        if (!body.targetId && !rel.targetOptional) {
+            return h.validationError('Field "targetId" is required', reqInfo, body)
+        }
+
+        const diagram = h.findById(body.diagramId)
+        if (!diagram || !diagram.ownedViews) {
+            return { success: false, error: 'Diagram not found: ' + body.diagramId, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        const tailView = h.findViewOnDiagramByAnyId(diagram, body.sourceId)
+        if (!tailView) {
+            return h.validationError('Source element not found on diagram: ' + body.sourceId, reqInfo, body)
+        }
+
+        let headView = null
+        if (body.targetId) {
+            headView = h.findViewOnDiagramByAnyId(diagram, body.targetId)
+            if (!headView) {
+                return h.validationError('Target element not found on diagram: ' + body.targetId, reqInfo, body)
+            }
+        }
+
+        let parent = diagram._parent
+        if (!parent) {
+            return h.validationError('Diagram has no parent model', Object.assign({}, reqInfo, { body: body }))
+        }
+
+        try {
+            const options = {
+                id: rel.type,
+                parent: parent,
+                diagram: diagram,
+                tailView: tailView,
+                headView: headView
+            }
+            if (tailView.model) options.tailModel = tailView.model
+            if (headView && headView.model) options.headModel = headView.model
+
+            // Pass coordinates to factory (required by UMLTimeSegment and similar)
+            if (body.x1 !== undefined) options.x1 = body.x1
+            if (body.y1 !== undefined) options.y1 = body.y1
+            if (body.x2 !== undefined) options.x2 = body.x2
+            if (body.y2 !== undefined) options.y2 = body.y2
+
+            // Some factory functions (e.g. UMLTimeSegment) access options.editor.canvas.
+            // Provide the current diagram editor if available.
+            const editor = app.diagrams ? app.diagrams.getEditor() : null
+            if (editor) {
+                options.editor = editor
+            }
+
+            const view = app.factory.createModelAndView(options)
+            const model = view.model || view
+
+            if (body.name && model && typeof model._id === 'string') {
+                app.engine.setProperty(model, 'name', body.name)
+            }
+
+            // Apply end1/end2 updates
+            if (rel.hasEnds && model) {
+                if (body.end1 && model.end1) {
+                    applyEndFields(model.end1, body.end1, rel.endFields)
+                }
+                if (body.end2 && model.end2) {
+                    applyEndFields(model.end2, body.end2, rel.endFields)
+                }
+            }
+
+            // Apply extra fields
+            if (rel.createFields) {
+                rel.createFields.forEach(function (f) {
+                    const entry = parseFieldEntry(f)
+                    if (body[entry.param] !== undefined && entry.param !== 'name' && entry.param !== 'diagramId' && entry.param !== 'sourceId' && entry.param !== 'targetId' && entry.param !== 'end1' && entry.param !== 'end2') {
+                        if (model && typeof model._id === 'string') {
+                            app.engine.setProperty(model, entry.prop, body[entry.param])
+                        }
+                    }
+                })
+            }
+
+            // Apply style properties to the view (not the model)
+            const styleProps = ['lineColor', 'fillColor', 'fontColor']
+            styleProps.forEach(function (prop) {
+                if (body[prop] !== undefined) {
+                    app.engine.setProperty(view, prop, body[prop])
+                }
+            })
+
+            // Auto-expand frame to contain newly created relation
+            h.autoExpandFrame(diagram)
+
+            const relSerializer = rel.serialize || function (e) { return defaultSerializeRelation(e, rel) }
+            return {
+                success: true,
+                message: 'Created ' + rel.name.replace(/-/g, ' ') + ' "' + (model ? model.name || rel.type : rel.type) + '"',
+                request: Object.assign({}, reqInfo, { body: body }),
+                data: relSerializer(model)
+            }
+        } catch (e) {
+            return { success: false, error: 'Failed to create relation: ' + (e.message || String(e)), request: Object.assign({}, reqInfo, { body: body }) }
+        }
+    }
+}
+
+function applyEndFields(end, values, endFields) {
+    const fields = endFields || ['name', 'navigable', 'aggregation', 'multiplicity']
+    fields.forEach(function (f) {
+        if (values[f] !== undefined) {
+            app.engine.setProperty(end, f, values[f])
+        }
+    })
+}
+
+function makeGetRelation(config, rel) {
+    const checkType = rel.modelType || rel.type
+    return function (params, query, body, reqInfo) {
+        const elem = h.findById(params.id)
+        if (!elem || elem.constructor.name !== checkType) {
+            return { success: false, error: rel.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+        const relSerializer = rel.serialize || function (e) { return defaultSerializeRelation(e, rel) }
+        return {
+            success: true,
+            message: 'Retrieved ' + rel.name.replace(/-/g, ' ') + ' "' + (elem.name || params.id) + '"',
+            request: reqInfo,
+            data: relSerializer(elem)
+        }
+    }
+}
+
+function makeUpdateRelation(config, rel) {
+    const updateFields = rel.updateFields || ['name', 'documentation']
+    const fieldDefs = updateFields.map(resolveFieldDef)
+    const fieldNames = fieldDefs.map(function (d) { return d.name })
+    const checkType = rel.modelType || rel.type
+    // Add end1/end2 if applicable
+    const allFieldNames = fieldNames.slice()
+    if (rel.hasEnds) {
+        if (allFieldNames.indexOf('end1') === -1) allFieldNames.push('end1')
+        if (allFieldNames.indexOf('end2') === -1) allFieldNames.push('end2')
+    }
+
+    return function (params, query, body, reqInfo) {
+        const checks = [h.checkUnknownFields(body, allFieldNames)]
+        fieldDefs.forEach(function (d) {
+            checks.push(h.checkFieldType(body, d.name, d.type))
+        })
+        const err = h.validate(checks)
+        if (err) return h.validationError(err, reqInfo, body)
+
+        if (Object.keys(body).length === 0) {
+            return h.validationError('At least one field must be provided. Allowed fields: ' + allFieldNames.join(', '), reqInfo, body)
+        }
+
+        const elem = h.findById(params.id)
+        if (!elem || elem.constructor.name !== checkType) {
+            return { success: false, error: rel.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: Object.assign({}, reqInfo, { body: body }) }
+        }
+
+        const updated = []
+        fieldNames.forEach(function (f) {
+            if (body[f] !== undefined && f !== 'end1' && f !== 'end2') {
+                app.engine.setProperty(elem, f, body[f])
+                updated.push(f)
+            }
+        })
+
+        if (rel.hasEnds) {
+            if (body.end1 && elem.end1) {
+                applyEndFields(elem.end1, body.end1, rel.endFields)
+                updated.push('end1')
+            }
+            if (body.end2 && elem.end2) {
+                applyEndFields(elem.end2, body.end2, rel.endFields)
+                updated.push('end2')
+            }
+        }
+
+        const relSerializer = rel.serialize || function (e) { return defaultSerializeRelation(e, rel) }
+        return {
+            success: true,
+            message: 'Updated ' + rel.name.replace(/-/g, ' ') + ' "' + (elem.name || params.id) + '" (fields: ' + updated.join(', ') + ')',
+            request: Object.assign({}, reqInfo, { body: body }),
+            data: relSerializer(elem)
+        }
+    }
+}
+
+function makeDeleteRelation(config, rel) {
+    const checkType = rel.modelType || rel.type
+    return function (params, query, body, reqInfo) {
+        const elem = h.findById(params.id)
+        if (!elem || elem.constructor.name !== checkType) {
+            return { success: false, error: rel.name.replace(/-/g, ' ') + ' not found: ' + params.id, request: reqInfo }
+        }
+
+        const name = elem.name || params.id
+
+        const views = []
+        const allDiagrams = app.repository.select('@Diagram')
+        allDiagrams.forEach(function (d) {
+            if (d.ownedViews) {
+                d.ownedViews.forEach(function (v) {
+                    if (v.model && v.model._id === params.id) {
+                        views.push(v)
+                    }
+                })
+            }
+        })
+
+        app.engine.deleteElements([elem], views)
+        return {
+            success: true,
+            message: 'Deleted ' + rel.name.replace(/-/g, ' ') + ' "' + name + '"',
+            request: reqInfo,
+            data: { deleted: params.id, name: name }
+        }
+    }
+}
+
+// ============================================================
+// Router builder
+// ============================================================
+
+/**
+ * Build a routing function from a family config.
+ * Returns a function(method, path, body, reqInfo) that either returns
+ * a response object or null (if the route doesn't match).
+ */
+function createRouter(config) {
+    const routes = createFamilyHandlers(config)
+    const compiledRoutes = routes.map(function (r) {
+        return {
+            method: r.method,
+            regex: patternToRegex(r.pattern),
+            paramNames: extractParamNames(r.pattern),
+            handler: r.handler,
+            pattern: r.pattern
+        }
+    })
+
+    return function routeFamily(method, path, query, body, reqInfo) {
+        for (let i = 0; i < compiledRoutes.length; i++) {
+            const route = compiledRoutes[i]
+            if (route.method !== method) continue
+            const match = path.match(route.regex)
+            if (match) {
+                const params = {}
+                for (let j = 0; j < route.paramNames.length; j++) {
+                    try {
+                        params[route.paramNames[j]] = decodeURIComponent(match[j + 1])
+                    } catch (e) {
+                        params[route.paramNames[j]] = match[j + 1]
+                    }
+                }
+                return route.handler(params, query, body, reqInfo)
+            }
+        }
+        return null
+    }
+}
+
+function patternToRegex(pattern) {
+    // Escape special regex chars, then replace :param with capture groups
+    const escaped = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const withParams = escaped.replace(/:(\w+)/g, '([^/]+)')
+    return new RegExp('^' + withParams + '$')
+}
+
+function extractParamNames(pattern) {
+    const names = []
+    const re = /:(\w+)/g
+    let m
+    while ((m = re.exec(pattern)) !== null) {
+        names.push(m[1])
+    }
+    return names
+}
+
+/**
+ * Generate endpoint list strings for GET /api/status
+ */
+function getEndpointList(config) {
+    const routes = createFamilyHandlers(config)
+    return routes.map(function (r) {
+        const methodPad = r.method + ' '.repeat(Math.max(0, 6 - r.method.length))
+        return methodPad + ' ' + r.pattern
+    })
+}
+
+// ============================================================
+// Exports
+// ============================================================
+
+module.exports = {
+    createFamilyHandlers: createFamilyHandlers,
+    createRouter: createRouter,
+    getEndpointList: getEndpointList,
+    // Expose for custom serializers in family configs
+    defaultSerializeNode: defaultSerializeNode,
+    defaultSerializeRelation: defaultSerializeRelation,
+    defaultSerializeChild: defaultSerializeChild,
+    serializeEnd: serializeEnd
+}
+
+},
+function(module, exports) {
+/**
+ * Shared helper functions extracted from api-handler.js
+ * Used by both the main api-handler and the CRUD factory.
+ */
+
+// ============================================================
+// Validation Helpers
+// ============================================================
+
+function checkUnknownFields(body, allowedFields) {
+    const unknown = Object.keys(body).filter(function (k) {
+        return allowedFields.indexOf(k) === -1
+    })
+    if (unknown.length > 0) {
+        return 'Unknown field(s): ' + unknown.join(', ') + '. Allowed fields: ' + allowedFields.join(', ')
+    }
+    return null
+}
+
+function checkFieldType(body, field, expectedType) {
+    if (body[field] === undefined) {
+        return null
+    }
+    const val = body[field]
+    if (expectedType === 'string' && typeof val !== 'string') {
+        return 'Field "' + field + '" must be a string, got ' + typeof val
+    }
+    if (expectedType === 'boolean' && typeof val !== 'boolean') {
+        return 'Field "' + field + '" must be a boolean, got ' + typeof val
+    }
+    if (expectedType === 'number' && typeof val !== 'number') {
+        return 'Field "' + field + '" must be a number, got ' + typeof val
+    }
+    if (expectedType === 'object' && (typeof val !== 'object' || val === null || Array.isArray(val))) {
+        return 'Field "' + field + '" must be an object'
+    }
+    if (expectedType === 'string|null' && val !== null && typeof val !== 'string') {
+        return 'Field "' + field + '" must be a string or null, got ' + typeof val
+    }
+    return null
+}
+
+function checkNonEmptyString(body, field) {
+    if (body[field] === undefined) {
+        return null
+    }
+    if (typeof body[field] !== 'string' || body[field].trim() === '') {
+        return 'Field "' + field + '" must be a non-empty string'
+    }
+    return null
+}
+
+function validate(checks) {
+    for (let i = 0; i < checks.length; i++) {
+        if (checks[i]) {
+            return checks[i]
+        }
+    }
+    return null
+}
+
+function validationError(error, requestInfo, body) {
+    const result = { success: false, error: error, request: requestInfo }
+    if (body && Object.keys(body).length > 0) {
+        result.request = Object.assign({}, requestInfo, { body: body })
+    }
+    return result
+}
+
+// ============================================================
+// Serialization
+// ============================================================
+
+function serializeElement(elem) {
+    if (!elem) {
+        return null
+    }
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    return result
+}
+
+function serializeGenericDiagram(diagram) {
+    if (!diagram) {
+        return null
+    }
+    return {
+        _id: diagram._id,
+        _type: diagram.constructor.name,
+        name: diagram.name || '',
+        _parentId: diagram._parent ? diagram._parent._id : null
+    }
+}
+
+function serializeGenericDiagramDetail(diagram) {
+    if (!diagram) {
+        return null
+    }
+    return {
+        _id: diagram._id,
+        _type: diagram.constructor.name,
+        name: diagram.name || '',
+        _parentId: diagram._parent ? diagram._parent._id : null,
+        ownedViewsCount: diagram.ownedViews ? diagram.ownedViews.length : 0
+    }
+}
+
+function serializeViewInfo(view) {
+    if (!view) {
+        return null
+    }
+    const result = {
+        _id: view._id,
+        _type: view.constructor.name
+    }
+    if (view.model) {
+        result.modelId = view.model._id
+    }
+    if (view.left !== undefined) {
+        result.left = view.left
+    }
+    if (view.top !== undefined) {
+        result.top = view.top
+    }
+    if (view.width !== undefined) {
+        result.width = view.width
+    }
+    if (view.height !== undefined) {
+        result.height = view.height
+    }
+    return result
+}
+
+// ============================================================
+// Lookup Helpers
+// ============================================================
+
+function findById(id) {
+    return app.repository.get(id) || null
+}
+
+function findViewOnDiagram(diagram, modelId) {
+    if (!diagram || !diagram.ownedViews) {
+        return null
+    }
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const view = diagram.ownedViews[i]
+        if (view.model && view.model._id === modelId) {
+            return view
+        }
+    }
+    return null
+}
+
+function findViewOnDiagramByAnyId(diagram, id) {
+    if (!diagram || !diagram.ownedViews) {
+        return null
+    }
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const view = diagram.ownedViews[i]
+        if (view._id === id) {
+            return view
+        }
+        if (view.model && view.model._id === id) {
+            return view
+        }
+    }
+    return null
+}
+
+// ============================================================
+// Frame Auto-Expansion
+// ============================================================
+
+// View types whose width tracks the frame rather than representing intrinsic
+// content width. In timing diagrams, lifelines and states always span the
+// full frame width. Including them in horizontal bounds calculations would
+// prevent the frame from shrinking and cause it to grow on every element creation.
+const FRAME_TRACKING_TYPES = [
+    'UMLTimingLifelineView',
+    'UMLTimingStateView'
+]
+
+/**
+ * Get the bounding box of a view, handling both NodeViews and EdgeViews.
+ *
+ * Priority: left/top/width/height (if non-degenerate) → points collection.
+ *
+ * After diagram_layout, even EdgeViews get valid left/top/width/height,
+ * while their points collection may retain pre-layout coordinates. Before
+ * layout, EdgeViews have left/top/width/height all 0 — in that case, the
+ * points collection provides the actual visual extent.
+ *
+ * @param {Object} v - The view to get bounds for
+ * @returns {Object|null} { left, top, right, bottom } or null
+ */
+function getViewBounds(v) {
+    // Prefer left/top/width/height when they represent a non-degenerate box.
+    // After diagram_layout, even EdgeViews get valid left/top/width/height,
+    // while their points collection may still hold pre-layout coordinates.
+    if (v.left !== undefined && v.top !== undefined &&
+        ((v.width || 0) > 0 || (v.height || 0) > 0)) {
+        return {
+            left: v.left,
+            top: v.top,
+            right: v.left + (v.width || 0),
+            bottom: v.top + (v.height || 0)
+        }
+    }
+    if (v.points && v.getBoundingBox) {
+        const box = v.getBoundingBox()
+        return { left: box.x1, top: box.y1, right: box.x2, bottom: box.y2 }
+    }
+    // Last resort: use left/top even if width/height are 0
+    if (v.left !== undefined && v.top !== undefined) {
+        return {
+            left: v.left,
+            top: v.top,
+            right: v.left + (v.width || 0),
+            bottom: v.top + (v.height || 0)
+        }
+    }
+    return null
+}
+
+/**
+ * Find the diagram-level frame view (UMLFrameView, UMLTimingFrameView, etc.).
+ * Wireframe frame views (WFFrameView, WFMobileFrameView, etc.) are content
+ * elements, not diagram-level frames, so they are excluded.
+ *
+ * @param {Object} diagram - The diagram to search
+ * @returns {Object|null} The diagram-level frame view, or null
+ */
+function findDiagramFrame(diagram) {
+    if (!diagram || !diagram.ownedViews) return null
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const name = diagram.ownedViews[i].constructor.name
+        // WF*FrameView are wireframe content frames, not diagram-level frames
+        if (name.endsWith('FrameView') && !name.startsWith('WF')) {
+            return diagram.ownedViews[i]
+        }
+    }
+    return null
+}
+
+/**
+ * Auto-expand the UMLFrameView on a diagram to contain all views.
+ * Call this after creating elements/relations to prevent views from
+ * falling outside the diagram frame.
+ *
+ * Logic: content bounds + margin → frame size (expand only, never shrink).
+ * Frame-tracking views are then resized to match the new frame width.
+ *
+ * @param {Object} diagram - The diagram whose frame should be expanded
+ * @param {number} [margin=30] - Padding in pixels beyond the outermost views
+ */
+function autoExpandFrame(diagram, margin) {
+    if (!diagram || !diagram.ownedViews) return
+    if (margin === undefined) margin = 30
+
+    const frame = findDiagramFrame(diagram)
+    if (!frame) return
+
+    // Calculate content bounds (frame-tracking views → vertical only)
+    let maxX = -Infinity
+    let maxY = -Infinity
+    const trackingViews = []
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const v = diagram.ownedViews[i]
+        if (v === frame) continue
+        const bounds = getViewBounds(v)
+        if (!bounds) continue
+
+        if (FRAME_TRACKING_TYPES.indexOf(v.constructor.name) !== -1) {
+            trackingViews.push(v)
+        } else {
+            if (bounds.right > maxX) maxX = bounds.right
+        }
+        if (bounds.bottom > maxY) maxY = bounds.bottom
+    }
+
+    if (maxX === -Infinity && maxY === -Infinity) return
+
+    // Expand frame if content extends beyond it (never shrink)
+    const frameRight = frame.left + frame.width
+    const frameBottom = frame.top + frame.height
+
+    let newWidth = frame.width
+    let newHeight = frame.height
+    let needsUpdate = false
+
+    if (maxX !== -Infinity && maxX + margin > frameRight) {
+        newWidth = maxX - frame.left + margin
+        needsUpdate = true
+    }
+    if (maxY !== -Infinity && maxY + margin > frameBottom) {
+        newHeight = maxY - frame.top + margin
+        needsUpdate = true
+    }
+
+    if (needsUpdate) {
+        app.engine.setProperty(frame, 'width', newWidth)
+        app.engine.setProperty(frame, 'height', newHeight)
+
+        // Resize tracking views to match the new frame
+        for (let i = 0; i < trackingViews.length; i++) {
+            const sv = trackingViews[i]
+            if (sv.width !== newWidth) app.engine.setProperty(sv, 'width', newWidth)
+        }
+    }
+}
+
+/**
+ * Reposition and resize the UMLFrameView to tightly contain all views.
+ * Unlike autoExpandFrame (which only expands right/bottom), this also
+ * adjusts the frame's left/top position. Intended for use after diagram layout.
+ *
+ * In timing diagrams, certain view types (lifelines, timing states) span the
+ * full frame width by design — they track the frame rather than having intrinsic
+ * widths. These are identified by type name and excluded from horizontal bounds
+ * calculation. After the frame is resized, they are adjusted to match.
+ *
+ * @param {Object} diagram - The diagram whose frame should be adjusted
+ * @param {number} [margin=30] - Padding in pixels around the views
+ */
+function fitFrameToViews(diagram, margin) {
+    if (!diagram || !diagram.ownedViews) return
+    if (margin === undefined) margin = 30
+
+    const frame = findDiagramFrame(diagram)
+    if (!frame) return
+
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+    const trackingViews = []
+
+    for (let i = 0; i < diagram.ownedViews.length; i++) {
+        const v = diagram.ownedViews[i]
+        if (v === frame) continue
+        const bounds = getViewBounds(v)
+        if (!bounds) continue
+
+        const isTracking = FRAME_TRACKING_TYPES.indexOf(v.constructor.name) !== -1
+
+        if (isTracking) {
+            // Frame-tracking view: only consider vertical extent
+            trackingViews.push(v)
+            if (bounds.top < minY) minY = bounds.top
+            if (bounds.bottom > maxY) maxY = bounds.bottom
+        } else {
+            // Content view: consider full extent
+            if (bounds.left < minX) minX = bounds.left
+            if (bounds.top < minY) minY = bounds.top
+            if (bounds.right > maxX) maxX = bounds.right
+            if (bounds.bottom > maxY) maxY = bounds.bottom
+        }
+    }
+
+    if (minY === Infinity) return // No views found
+
+    // If no content views provided horizontal bounds (e.g. diagram has only
+    // tracking views), fall back to using them for horizontal bounds too.
+    if (minX === Infinity) {
+        for (let i = 0; i < trackingViews.length; i++) {
+            const bounds = getViewBounds(trackingViews[i])
+            if (bounds) {
+                if (bounds.left < minX) minX = bounds.left
+                if (bounds.right > maxX) maxX = bounds.right
+            }
+        }
+    }
+
+    if (minX === Infinity) return
+
+    // When tracking views exist (e.g. timing diagrams), content views are
+    // positioned relative to the tracking views. Moving the frame's left
+    // position causes tracking views to shift, which in turn shifts the
+    // content — creating a feedback loop that never converges.
+    // Fix: only move left LEFTWARD (expand), never rightward (compact).
+    const hasTrackingViews = trackingViews.length > 0
+
+    let newLeft, newTop, newWidth, newHeight
+
+    if (hasTrackingViews) {
+        // Keep frame left (or expand leftward if content extends beyond it)
+        newLeft = Math.min(frame.left, Math.max(0, minX - margin))
+        newTop = Math.min(frame.top, Math.max(0, minY - margin))
+        // Width must accommodate rightmost content from current left
+        newWidth = Math.max(frame.width, maxX + margin - newLeft)
+        newHeight = Math.max(frame.height, maxY + margin - newTop)
+    } else {
+        // No tracking views: compact frame to tightly fit content
+        newLeft = Math.max(0, minX - margin)
+        newTop = Math.max(0, minY - margin)
+        newWidth = maxX - newLeft + margin
+        newHeight = maxY - newTop + margin
+    }
+
+    // Apply frame changes
+    if (newLeft !== frame.left) app.engine.setProperty(frame, 'left', newLeft)
+    if (newTop !== frame.top) app.engine.setProperty(frame, 'top', newTop)
+    if (newWidth !== frame.width) app.engine.setProperty(frame, 'width', newWidth)
+    if (newHeight !== frame.height) app.engine.setProperty(frame, 'height', newHeight)
+
+    // Resize frame-tracking views to match the new frame dimensions
+    for (let i = 0; i < trackingViews.length; i++) {
+        const sv = trackingViews[i]
+        if (sv.left !== newLeft) app.engine.setProperty(sv, 'left', newLeft)
+        if (sv.width !== newWidth) app.engine.setProperty(sv, 'width', newWidth)
+    }
+}
+
+// Use the v8 engine to make the new path undoable.
+function clearEdgeWaypoints(edgeView) {
+    if (!edgeView || !edgeView.tail || !edgeView.head || !edgeView.points) return
+    const points = new type.Points()
+    for (const endpoint of [edgeView.tail, edgeView.head]) {
+        const box = endpoint.getBoundingBox()
+        points.add(new type.Point((box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2))
+    }
+    app.engine.modifyEdge(edgeView, points)
+}
+
+// ============================================================
+// Exports
+// ============================================================
+
+module.exports = {
+    // Validation
+    checkUnknownFields: checkUnknownFields,
+    checkFieldType: checkFieldType,
+    checkNonEmptyString: checkNonEmptyString,
+    validate: validate,
+    validationError: validationError,
+    // Serialization
+    serializeElement: serializeElement,
+    serializeGenericDiagram: serializeGenericDiagram,
+    serializeGenericDiagramDetail: serializeGenericDiagramDetail,
+    serializeViewInfo: serializeViewInfo,
+    // Lookup
+    findById: findById,
+    findViewOnDiagram: findViewOnDiagram,
+    findViewOnDiagramByAnyId: findViewOnDiagramByAnyId,
+    // Frame
+    getViewBounds: getViewBounds,
+    autoExpandFrame: autoExpandFrame,
+    fitFrameToViews: fitFrameToViews,
+    // Edge routing
+    clearEdgeWaypoints: clearEdgeWaypoints
+}
+
+},
+function(module, exports) {
+// File entries are kept in memory. StarUML 8 scripts have no filesystem access.
+function isFileName(name) {
+    return !!name && name !== '.' && name !== '..' && !/[\\/\0]/.test(name)
+}
+
+function textEntry(relPath, text) {
+    return { path: relPath, encoding: 'utf8', content: text }
+}
+
+/**
+ * Validate a file entry received from the client.
+ * Returns an error message, or null if valid.
+ */
+function checkFileEntry(entry, fieldName) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return 'Field "' + fieldName + '" is required and must be an object { path, encoding, content }'
+    }
+    if (typeof entry.path !== 'string' || entry.path === '') {
+        return 'Field "' + fieldName + '.path" must be a non-empty string (file name)'
+    }
+    if (!isFileName(entry.path)) {
+        return 'Field "' + fieldName + '.path" must be a plain file name without directories'
+    }
+    if (entry.encoding !== 'utf8' && entry.encoding !== 'base64') {
+        return 'Field "' + fieldName + '.encoding" must be "utf8" or "base64"'
+    }
+    if (typeof entry.content !== 'string') {
+        return 'Field "' + fieldName + '.content" must be a string'
+    }
+    return null
+}
+
+module.exports = { isFileName, textEntry, checkFileEntry }
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'class',
+    label: 'Class/Package Diagram',
+    diagrams: { types: ['UMLClassDiagram', 'UMLPackageDiagram'] },
+    resources: [
+        {
+            name: 'classes',
+            types: ['UMLClass'],
+            updateFields: [
+                'name', 'documentation',
+                { name: 'isAbstract', type: 'boolean' },
+                { name: 'isLeaf', type: 'boolean' },
+                { name: 'isActive', type: 'boolean' }
+            ],
+            children: [
+                { name: 'attributes', type: 'UMLAttribute', field: 'attributes', createFields: ['name', 'type', 'visibility', 'isStatic', 'defaultValue'] },
+                { name: 'operations', type: 'UMLOperation', field: 'operations', createFields: ['name', 'visibility', 'isStatic'] },
+                { name: 'receptions', type: 'UMLReception', field: 'receptions' },
+                { name: 'template-parameters', type: 'UMLTemplateParameter', field: 'templateParameters' }
+            ],
+            serialize: function (elem) {
+                if (!elem) return null
+                const result = {
+                    _id: elem._id,
+                    _type: elem.constructor.name,
+                    name: elem.name || '',
+                    _parentId: elem._parent ? elem._parent._id : null
+                }
+                if (elem.documentation) result.documentation = elem.documentation
+                if (elem.isAbstract) result.isAbstract = true
+                if (elem.isLeaf) result.isLeaf = true
+                if (elem.isActive) result.isActive = true
+                result.attributes = (elem.attributes || []).map(function (a) {
+                    return { _id: a._id, name: a.name || '', type: a.type || '', visibility: a.visibility, isStatic: a.isStatic || false }
+                })
+                result.operations = (elem.operations || []).map(function (o) {
+                    return { _id: o._id, name: o.name || '', visibility: o.visibility, isStatic: o.isStatic || false }
+                })
+                return result
+            }
+        },
+        {
+            name: 'interfaces',
+            types: ['UMLInterface'],
+            children: [
+                { name: 'attributes', type: 'UMLAttribute', field: 'attributes', createFields: ['name', 'type', 'visibility'] },
+                { name: 'operations', type: 'UMLOperation', field: 'operations', createFields: ['name', 'visibility'] }
+            ]
+        },
+        {
+            name: 'enumerations',
+            types: ['UMLEnumeration'],
+            children: [
+                { name: 'literals', type: 'UMLEnumerationLiteral', field: 'literals' }
+            ]
+        },
+        {
+            name: 'data-types',
+            types: ['UMLDataType', 'UMLPrimitiveType', 'UMLSignal']
+        },
+        {
+            name: 'packages',
+            types: ['UMLPackage', 'UMLModel', 'UMLSubsystem']
+        }
+    ],
+    relations: [
+        {
+            name: 'associations',
+            type: 'UMLAssociation',
+            hasEnds: true,
+            endFields: ['name', 'navigable', 'aggregation', 'multiplicity']
+        },
+        { name: 'generalizations', type: 'UMLGeneralization' },
+        { name: 'dependencies', type: 'UMLDependency' },
+        { name: 'interface-realizations', type: 'UMLInterfaceRealization' },
+        { name: 'realizations', type: 'UMLRealization' },
+        { name: 'template-bindings', type: 'UMLTemplateBinding' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'usecase',
+    label: 'Use Case Diagram',
+    diagrams: { types: ['UMLUseCaseDiagram'] },
+    resources: [
+        { name: 'actors', types: ['UMLActor'] },
+        {
+            name: 'use-cases',
+            types: ['UMLUseCase'],
+            children: [
+                { name: 'extension-points', type: 'UMLExtensionPoint', field: 'extensionPoints' }
+            ]
+        },
+        { name: 'subjects', types: ['UMLUseCaseSubject'] }
+    ],
+    relations: [
+        { name: 'associations', type: 'UMLAssociation', hasEnds: true, endFields: ['name', 'navigable', 'aggregation', 'multiplicity'] },
+        { name: 'includes', type: 'UMLInclude' },
+        { name: 'extends', type: 'UMLExtend' },
+        { name: 'generalizations', type: 'UMLGeneralization' },
+        { name: 'dependencies', type: 'UMLDependency' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'activity',
+    label: 'Activity Diagram',
+    diagrams: { types: ['UMLActivityDiagram'] },
+    resources: [
+        {
+            name: 'actions',
+            types: ['UMLAction'],
+            createFields: ['body'],
+            updateFields: ['name', 'documentation', 'body'],
+            serialize: function (elem) {
+                const result = load(2).defaultSerializeNode(elem)
+                if (elem.body !== undefined) result.body = elem.body || ''
+                return result
+            },
+            children: [
+                { name: 'pins', type: 'UMLInputPin', field: 'inputs', createFields: ['name'] },
+                { name: 'output-pins', type: 'UMLOutputPin', field: 'outputs', createFields: ['name'] }
+            ]
+        },
+        {
+            name: 'control-nodes',
+            types: [
+                'UMLInitialNode', 'UMLActivityFinalNode', 'UMLFlowFinalNode',
+                'UMLForkNode', 'UMLJoinNode', 'UMLMergeNode', 'UMLDecisionNode',
+                'UMLActivityEdgeConnector'
+            ]
+        },
+        {
+            name: 'object-nodes',
+            types: ['UMLObjectNode', 'UMLCentralBufferNode', 'UMLDataStoreNode']
+        },
+        { name: 'partitions', types: ['UMLActivityPartition'] },
+        { name: 'regions', types: ['UMLExpansionRegion', 'UMLInterruptibleActivityRegion'] }
+    ],
+    relations: [
+        { name: 'control-flows', type: 'UMLControlFlow', updateFields: ['name', 'documentation', 'guard'] },
+        { name: 'object-flows', type: 'UMLObjectFlow' },
+        { name: 'exception-handlers', type: 'UMLExceptionHandler' },
+        { name: 'activity-interrupts', type: 'UMLActivityInterrupt' }
+    ]
+}
+
+},
+function(module, exports) {
+const VALID_PSEUDOSTATE_KINDS = [
+    'initial', 'deepHistory', 'shallowHistory', 'join', 'fork',
+    'junction', 'choice', 'entryPoint', 'exitPoint'
+]
+
+module.exports = {
+    prefix: 'statemachine',
+    label: 'State Machine Diagram',
+    diagrams: { types: ['UMLStatechartDiagram'] },
+    resources: [
+        {
+            name: 'states',
+            types: ['UMLState', 'UMLSubmachineState'],
+            children: [
+                { name: 'regions', type: 'UMLRegion', field: 'regions' }
+            ]
+        },
+        {
+            name: 'pseudostates',
+            types: ['UMLPseudostate'],
+            createFields: [{ param: 'pseudostateKind', prop: 'kind' }],
+            serialize: function (elem) {
+                if (!elem) return null
+                return {
+                    _id: elem._id,
+                    _type: elem.constructor.name,
+                    name: elem.name || '',
+                    kind: elem.kind || 'initial',
+                    documentation: elem.documentation || undefined,
+                    _parentId: elem._parent ? elem._parent._id : null
+                }
+            }
+        },
+        { name: 'final-states', types: ['UMLFinalState'] }
+    ],
+    relations: [
+        {
+            name: 'transitions',
+            type: 'UMLTransition',
+            updateFields: ['name', 'documentation', 'guard'],
+            createFields: ['guard']
+        }
+    ],
+    _constants: {
+        validPseudostateKinds: VALID_PSEUDOSTATE_KINDS
+    }
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'component',
+    label: 'Component Diagram',
+    diagrams: { types: ['UMLComponentDiagram'] },
+    resources: [
+        { name: 'components', types: ['UMLComponent'] },
+        {
+            name: 'artifacts',
+            types: ['UMLArtifact'],
+            createFields: ['fileName'],
+            updateFields: ['name', 'documentation', 'fileName'],
+            serialize: function (elem) {
+                const result = load(2).defaultSerializeNode(elem)
+                if (elem.fileName !== undefined) result.fileName = elem.fileName || ''
+                return result
+            }
+        }
+    ],
+    relations: [
+        { name: 'component-realizations', type: 'UMLComponentRealization' },
+        { name: 'dependencies', type: 'UMLDependency' },
+        { name: 'generalizations', type: 'UMLGeneralization' },
+        { name: 'interface-realizations', type: 'UMLInterfaceRealization' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'deployment',
+    label: 'Deployment Diagram',
+    diagrams: { types: ['UMLDeploymentDiagram'] },
+    resources: [
+        { name: 'nodes', types: ['UMLNode'] },
+        { name: 'node-instances', types: ['UMLNodeInstance'] },
+        { name: 'artifact-instances', types: ['UMLArtifactInstance'] },
+        { name: 'component-instances', types: ['UMLComponentInstance'] },
+        { name: 'artifacts', types: ['UMLArtifact'] }
+    ],
+    relations: [
+        { name: 'deployments', type: 'UMLDeployment' },
+        { name: 'communication-paths', type: 'UMLCommunicationPath' },
+        { name: 'dependencies', type: 'UMLDependency' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'object',
+    label: 'Object Diagram',
+    diagrams: { types: ['UMLObjectDiagram'] },
+    resources: [
+        {
+            name: 'objects',
+            types: ['UMLObject'],
+            children: [
+                { name: 'slots', type: 'UMLSlot', field: 'slots' }
+            ]
+        }
+    ],
+    relations: [
+        { name: 'links', type: 'UMLLink' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'communication',
+    label: 'Communication Diagram',
+    diagrams: { types: ['UMLCommunicationDiagram'] },
+    resources: [
+        { name: 'lifelines', types: ['UMLLifeline'] }
+    ],
+    relations: [
+        { name: 'connectors', type: 'UMLConnector' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'composite',
+    label: 'Composite Structure Diagram',
+    diagrams: { types: ['UMLCompositeStructureDiagram'] },
+    resources: [
+        { name: 'ports', types: ['UMLPort'] },
+        { name: 'parts', types: ['UMLPart'], modelTypes: ['UMLAttribute'] },
+        { name: 'collaborations', types: ['UMLCollaboration'] },
+        { name: 'collaboration-uses', types: ['UMLCollaborationUse'] }
+    ],
+    relations: [
+        { name: 'role-bindings', type: 'UMLRoleBinding' },
+        { name: 'dependencies', type: 'UMLDependency' },
+        { name: 'realizations', type: 'UMLRealization' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'infoflow',
+    label: 'Information Flow Diagram',
+    diagrams: { types: ['UMLInformationFlowDiagram'] },
+    resources: [
+        { name: 'info-items', types: ['UMLInformationItem'] }
+    ],
+    relations: [
+        { name: 'information-flows', type: 'UMLInformationFlow' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'profile',
+    label: 'Profile Diagram',
+    diagrams: { types: ['UMLProfileDiagram'] },
+    resources: [
+        { name: 'profiles', types: ['UMLProfile'] },
+        {
+            name: 'stereotypes',
+            types: ['UMLStereotype'],
+            children: [
+                { name: 'attributes', type: 'UMLAttribute', field: 'attributes', createFields: ['name', 'type'] },
+                { name: 'operations', type: 'UMLOperation', field: 'operations', createFields: ['name', 'visibility', 'isStatic'] }
+            ]
+        },
+        { name: 'metaclasses', types: ['UMLMetaClass'] }
+    ],
+    relations: [
+        { name: 'extensions', type: 'UMLExtension' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'timing',
+    label: 'Timing Diagram',
+    diagrams: { types: ['UMLTimingDiagram'] },
+    resources: [
+        { name: 'lifelines', types: ['UMLLifeline'] },
+        { name: 'timing-states', types: ['UMLTimingState'], modelTypes: ['UMLConstraint'] }
+    ],
+    relations: [
+        { name: 'time-segments', type: 'UMLTimeSegment', modelType: 'UMLStateInvariant', targetOptional: true }
+    ]
+}
+
+},
+function(module, exports) {
+/**
+ * Serialize a UMLAction that represents an inline interaction or interaction use.
+ * Includes the linked UMLInteraction and child UMLSequenceDiagram IDs so that
+ * callers can add lifelines/messages to the child sequence diagram.
+ *
+ * Link chain:
+ *   Inline:  UMLAction.target → UMLSequenceDiagram → ._parent → UMLInteraction
+ *   Ref:     UMLAction.target → UMLInteractionUse → .refersTo → UMLInteraction
+ */
+function serializeOverviewAction(elem) {
+    if (!elem) return null
+    const result = {
+        _id: elem._id,
+        _type: elem.constructor.name,
+        name: elem.name || ''
+    }
+    if (elem.documentation) {
+        result.documentation = elem.documentation
+    }
+    if (elem._parent) {
+        result._parentId = elem._parent._id
+    }
+    if (elem.target) {
+        const target = elem.target
+        const targetType = target.constructor.name
+        if (targetType === 'UMLSequenceDiagram') {
+            result.sequenceDiagramId = target._id
+            if (target._parent && target._parent.constructor.name === 'UMLInteraction') {
+                result.interactionId = target._parent._id
+            }
+        } else if (targetType === 'UMLInteractionUse') {
+            if (target.refersTo && target.refersTo.constructor.name === 'UMLInteraction') {
+                result.interactionId = target.refersTo._id
+            }
+        }
+    }
+    return result
+}
+
+module.exports = {
+    prefix: 'overview',
+    label: 'Interaction Overview Diagram',
+    diagrams: { types: ['UMLInteractionOverviewDiagram'] },
+    resources: [
+        { name: 'interaction-uses', types: ['UMLInteractionUseInOverview'], modelTypes: ['UMLAction'], serialize: serializeOverviewAction },
+        { name: 'interactions', types: ['UMLInteractionInOverview'], modelTypes: ['UMLAction'], serialize: serializeOverviewAction },
+        {
+            name: 'control-nodes',
+            types: [
+                'UMLInitialNode', 'UMLActivityFinalNode', 'UMLFlowFinalNode',
+                'UMLForkNode', 'UMLJoinNode', 'UMLMergeNode', 'UMLDecisionNode'
+            ]
+        }
+    ],
+    relations: [
+        { name: 'control-flows', type: 'UMLControlFlow' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'flowchart',
+    label: 'Flowchart Diagram',
+    diagrams: { types: ['FCFlowchartDiagram'] },
+    resources: [
+        {
+            name: 'nodes',
+            types: [
+                'FCProcess', 'FCTerminator', 'FCDecision', 'FCDelay', 'FCPredefinedProcess',
+                'FCAlternateProcess', 'FCData', 'FCDocument', 'FCMultiDocument', 'FCPreparation',
+                'FCDisplay', 'FCManualInput', 'FCManualOperation', 'FCCard', 'FCPunchedTape',
+                'FCConnector', 'FCOffPageConnector', 'FCOr', 'FCSummingJunction', 'FCCollate',
+                'FCSort', 'FCMerge', 'FCExtract', 'FCStoredData', 'FCDatabase',
+                'FCDirectAccessStorage', 'FCInternalStorage'
+            ]
+        }
+    ],
+    relations: [
+        { name: 'flows', type: 'FCFlow' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'dfd',
+    label: 'DFD Diagram',
+    diagrams: { types: ['DFDDiagram'] },
+    resources: [
+        { name: 'external-entities', types: ['DFDExternalEntity'] },
+        { name: 'processes', types: ['DFDProcess'] },
+        { name: 'data-stores', types: ['DFDDataStore'] }
+    ],
+    relations: [
+        { name: 'data-flows', type: 'DFDDataFlow' }
+    ]
+}
+
+},
+function(module, exports) {
+const { defaultSerializeNode, defaultSerializeRelation } = load(2)
+
+module.exports = {
+    prefix: 'bpmn',
+    label: 'BPMN Diagram',
+    diagrams: { types: ['BPMNDiagram'] },
+    resources: [
+        {
+            name: 'participants',
+            types: ['BPMNParticipant'],
+            children: [
+                { name: 'lanes', type: 'BPMNLane', field: 'ownedElements' }
+            ]
+        },
+        {
+            name: 'tasks',
+            types: [
+                'BPMNTask', 'BPMNSendTask', 'BPMNReceiveTask', 'BPMNServiceTask',
+                'BPMNUserTask', 'BPMNManualTask', 'BPMNBusinessRuleTask', 'BPMNScriptTask',
+                'BPMNCallActivity'
+            ],
+            createFields: ['script'],
+            updateFields: ['name', 'documentation', 'script'],
+            serialize: function (elem) {
+                const result = defaultSerializeNode(elem)
+                if (elem.script !== undefined) result.script = elem.script || ''
+                return result
+            }
+        },
+        {
+            name: 'sub-processes',
+            types: ['BPMNSubProcess', 'BPMNAdHocSubProcess', 'BPMNTransaction']
+        },
+        {
+            name: 'events',
+            types: [
+                'BPMNStartEvent', 'BPMNIntermediateThrowEvent', 'BPMNIntermediateCatchEvent',
+                'BPMNBoundaryEvent', 'BPMNEndEvent'
+            ],
+            children: [
+                {
+                    name: 'event-definitions',
+                    type: 'BPMNTimerEventDefinition',
+                    field: 'eventDefinitions',
+                    createFields: ['name', 'type'],
+                    _allTypes: [
+                        'BPMNCompensateEventDefinition', 'BPMNCancelEventDefinition',
+                        'BPMNErrorEventDefinition', 'BPMNLinkEventDefinition',
+                        'BPMNSignalEventDefinition', 'BPMNTimerEventDefinition',
+                        'BPMNEscalationEventDefinition', 'BPMNMessageEventDefinition',
+                        'BPMNTerminateEventDefinition', 'BPMNConditionalEventDefinition'
+                    ]
+                }
+            ]
+        },
+        {
+            name: 'gateways',
+            types: [
+                'BPMNExclusiveGateway', 'BPMNInclusiveGateway', 'BPMNComplexGateway',
+                'BPMNParallelGateway', 'BPMNEventBasedGateway'
+            ]
+        },
+        {
+            name: 'data-objects',
+            types: ['BPMNDataObject', 'BPMNDataStore', 'BPMNDataInput', 'BPMNDataOutput', 'BPMNMessage']
+        },
+        {
+            name: 'conversations',
+            types: ['BPMNConversation', 'BPMNSubConversation', 'BPMNCallConversation']
+        },
+        {
+            name: 'choreographies',
+            types: ['BPMNChoreographyTask', 'BPMNSubChoreography']
+        },
+        {
+            name: 'annotations',
+            types: ['BPMNTextAnnotation', 'BPMNGroup'],
+            createFields: ['text'],
+            updateFields: ['name', 'documentation', 'text'],
+            serialize: function (elem) {
+                const result = defaultSerializeNode(elem)
+                if (elem.text !== undefined) result.text = elem.text || ''
+                return result
+            }
+        }
+    ],
+    relations: [
+        {
+            name: 'sequence-flows',
+            type: 'BPMNSequenceFlow',
+            createFields: ['condition'],
+            updateFields: ['name', 'documentation', 'condition'],
+            serialize: function (elem) {
+                const result = defaultSerializeRelation(elem)
+                if (elem.condition !== undefined) result.condition = elem.condition || ''
+                return result
+            }
+        },
+        { name: 'message-flows', type: 'BPMNMessageFlow' },
+        { name: 'associations', type: 'BPMNAssociation' },
+        { name: 'data-associations', type: 'BPMNDataAssociation' },
+        { name: 'message-links', type: 'BPMNMessageLink' },
+        { name: 'conversation-links', type: 'BPMNConversationLink' }
+    ]
+}
+
+},
+function(module, exports) {
+const { defaultSerializeNode, defaultSerializeRelation } = load(2)
+
+function serializeC4Element(elem) {
+    const result = defaultSerializeNode(elem)
+    if (elem.technology !== undefined) result.technology = elem.technology || ''
+    if (elem.description !== undefined) result.description = elem.description || ''
+    return result
+}
+
+function serializeC4Relationship(elem) {
+    const result = defaultSerializeRelation(elem)
+    if (elem.technology !== undefined) result.technology = elem.technology || ''
+    if (elem.description !== undefined) result.description = elem.description || ''
+    return result
+}
+
+module.exports = {
+    prefix: 'c4',
+    label: 'C4 Diagram',
+    diagrams: { types: ['C4Diagram'] },
+    resources: [
+        {
+            name: 'elements',
+            types: [
+                'C4Person', 'C4SoftwareSystem', 'C4Container', 'C4ContainerDatabase',
+                'C4ContainerWebApp', 'C4ContainerDesktopApp', 'C4ContainerMobileApp',
+                'C4Component', 'C4Element'
+            ],
+            // Actual model class names for get/list filtering
+            // (C4ContainerDatabase etc. are toolbox aliases that create C4Container with kind)
+            modelTypes: [
+                'C4Person', 'C4SoftwareSystem', 'C4Container',
+                'C4Component', 'C4Element'
+            ],
+            createFields: ['technology', 'description'],
+            updateFields: ['name', 'documentation', 'technology', 'description'],
+            serialize: serializeC4Element
+        }
+    ],
+    relations: [
+        {
+            name: 'relationships',
+            type: 'C4Relationship',
+            createFields: ['technology', 'description'],
+            updateFields: ['name', 'documentation', 'technology', 'description'],
+            serialize: serializeC4Relationship
+        }
+    ]
+}
+
+},
+function(module, exports) {
+const { defaultSerializeNode } = load(2)
+
+module.exports = {
+    prefix: 'sysml',
+    label: 'SysML Diagram',
+    diagrams: {
+        types: [
+            'SysMLRequirementDiagram', 'SysMLBlockDefinitionDiagram',
+            'SysMLInternalBlockDiagram', 'SysMLParametricDiagram'
+        ]
+    },
+    resources: [
+        {
+            name: 'requirements',
+            types: ['SysMLRequirement'],
+            createFields: ['text', { param: 'requirementId', prop: 'id' }],
+            updateFields: [
+                'name', 'documentation', 'text',
+                { name: 'requirementId', type: 'string', prop: 'id' }
+            ],
+            serialize: function (elem) {
+                const result = defaultSerializeNode(elem)
+                if (elem.text !== undefined) result.text = elem.text || ''
+                if (elem.id !== undefined) result.requirementId = elem.id || ''
+                return result
+            }
+        },
+        {
+            name: 'blocks',
+            types: ['SysMLBlock', 'SysMLValueType', 'SysMLInterfaceBlock', 'SysMLConstraintBlock'],
+            children: [
+                { name: 'properties', type: 'SysMLProperty', field: 'properties', createFields: ['name', 'type'] },
+                { name: 'operations', type: 'UMLOperation', field: 'operations', createFields: ['name'] },
+                { name: 'flow-properties', type: 'SysMLFlowProperty', field: 'flowProperties', createFields: ['name'] }
+            ]
+        },
+        {
+            name: 'stakeholders',
+            types: ['SysMLStakeholder'],
+            createFields: ['concern'],
+            updateFields: ['name', 'documentation', 'concern'],
+            serialize: function (elem) {
+                const result = defaultSerializeNode(elem)
+                if (elem.concern !== undefined) result.concern = elem.concern || ''
+                return result
+            }
+        },
+        {
+            name: 'viewpoints',
+            types: ['SysMLViewpoint'],
+            createFields: ['purpose', 'language', 'presentation'],
+            updateFields: ['name', 'documentation', 'purpose', 'language', 'presentation'],
+            serialize: function (elem) {
+                const result = defaultSerializeNode(elem)
+                if (elem.purpose !== undefined) result.purpose = elem.purpose || ''
+                if (elem.language !== undefined) result.language = elem.language || ''
+                if (elem.presentation !== undefined) result.presentation = elem.presentation || ''
+                return result
+            }
+        },
+        { name: 'views', types: ['SysMLView'] },
+        {
+            name: 'parts',
+            types: ['SysMLPart', 'SysMLReference', 'SysMLValue', 'SysMLPort', 'SysMLConstraintProperty', 'SysMLConstraintParameter'],
+            // SysMLReference, SysMLValue, SysMLConstraintProperty, SysMLConstraintParameter
+            // all create SysMLProperty as the actual model type (factory ID ≠ model type).
+            modelTypes: ['SysMLPart', 'SysMLPort', 'SysMLProperty'],
+            // SysMLConstraintParameter's factory function (parameterFn) expects the diagram
+            // itself as parent, not diagram._parent. It internally resolves the SysMLBlock
+            // from diagram._parent.
+            diagramAsParent: ['SysMLConstraintParameter']
+        }
+    ],
+    relations: [
+        { name: 'conforms', type: 'SysMLConform' },
+        { name: 'exposes', type: 'SysMLExpose' },
+        { name: 'copies', type: 'SysMLCopy' },
+        { name: 'derive-reqts', type: 'SysMLDeriveReqt' },
+        { name: 'verifies', type: 'SysMLVerify' },
+        { name: 'satisfies', type: 'SysMLSatisfy' },
+        { name: 'refines', type: 'SysMLRefine' },
+        { name: 'connectors', type: 'SysMLConnector' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'wireframe',
+    label: 'Wireframe Diagram',
+    diagrams: { types: ['WFWireframeDiagram'] },
+    resources: [
+        {
+            name: 'frames',
+            types: ['WFFrame', 'WFMobileFrame', 'WFWebFrame', 'WFDesktopFrame']
+        },
+        {
+            name: 'widgets',
+            types: [
+                'WFButton', 'WFText', 'WFRadio', 'WFCheckbox', 'WFSwitch', 'WFLink',
+                'WFTabList', 'WFTab', 'WFInput', 'WFDropdown', 'WFPanel', 'WFImage',
+                'WFSeparator', 'WFAvatar', 'WFSlider'
+            ],
+            createFields: [{ param: 'checked', prop: 'checked' }],
+            updateFields: ['name', 'documentation', { name: 'checked', type: 'boolean', prop: 'checked' }],
+            serialize: function (elem) {
+                const result = load(2).defaultSerializeNode(elem)
+                if (elem.checked !== undefined) result.checked = !!elem.checked
+                return result
+            }
+        }
+    ],
+    relations: []
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'mindmap',
+    label: 'MindMap Diagram',
+    diagrams: { types: ['MMMindmapDiagram'] },
+    resources: [
+        { name: 'nodes', types: ['MMNode'] }
+    ],
+    relations: [
+        { name: 'edges', type: 'MMEdge' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'aws',
+    label: 'AWS Diagram',
+    diagrams: { types: ['AWSDiagram'] },
+    resources: [
+        {
+            name: 'elements',
+            types: [
+                'AWSGroup', 'AWSGenericGroup', 'AWSAvailabilityZone',
+                'AWSSecurityGroup', 'AWSService', 'AWSResource', 'AWSGeneralResource', 'AWSCallout'
+            ]
+        }
+    ],
+    relations: [
+        { name: 'arrows', type: 'AWSArrow' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'azure',
+    label: 'Azure Diagram',
+    diagrams: { types: ['AzureDiagram'] },
+    resources: [
+        {
+            name: 'elements',
+            types: ['AzureGroup', 'AzureService', 'AzureCallout']
+        }
+    ],
+    relations: [
+        { name: 'connectors', type: 'AzureConnector' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+    prefix: 'gcp',
+    label: 'GCP Diagram',
+    diagrams: { types: ['GCPDiagram'] },
+    resources: [
+        {
+            name: 'elements',
+            types: ['GCPUser', 'GCPZone', 'GCPProduct', 'GCPService']
+        }
+    ],
+    relations: [
+        { name: 'paths', type: 'GCPPath' }
+    ]
+}
+
+},
+function(module, exports) {
+module.exports = {
+  "name": "staruml-controller",
+  "title": "StarUML Controller",
+  "description": "Remote control StarUML diagrams (ERD, UML, BPMN, C4, SysML, and more) through the StarUML 8.1 API",
+  "homepage": "https://github.com/pontasan/staruml-controller",
+  "version": "3.0.0",
+  "keywords": [
+    "erd",
+    "uml",
+    "bpmn",
+    "c4",
+    "sysml",
+    "http",
+    "server",
+    "remote",
+    "controller",
+    "rest-api",
+    "automation"
+  ],
+  "author": {
+    "name": "StarUML Controller"
+  },
+  "license": "MIT",
+  "engines": {
+    "staruml": ">=8.1.0"
+  },
+  "scripts": {
+    "build": "node scripts/build-extension.js",
+    "start": "node bridge/server.js",
+    "test": "node --test test/*.test.js"
+  }
+}
+
+}]
+        const cache = []
+        function load(id) {
+            if (!cache[id]) {
+                const module = { exports: {} }
+                cache[id] = module
+                factories[id](module, module.exports)
+            }
+            return cache[id].exports
+        }
+        return load(0).route
+    })()
+}

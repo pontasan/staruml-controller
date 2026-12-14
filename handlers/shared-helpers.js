@@ -213,20 +213,9 @@ function getViewBounds(v) {
             bottom: v.top + (v.height || 0)
         }
     }
-    // Fallback for EdgeViews whose left/top/width/height are all 0:
-    // compute bounds from the points collection
-    if (v.points && typeof v.points.count === 'function' && v.points.count() > 0) {
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-        for (let i = 0; i < v.points.count(); i++) {
-            const pt = v.points.getPoint(i)
-            if (pt.x < minX) minX = pt.x
-            if (pt.y < minY) minY = pt.y
-            if (pt.x > maxX) maxX = pt.x
-            if (pt.y > maxY) maxY = pt.y
-        }
-        if (minX !== Infinity) {
-            return { left: minX, top: minY, right: maxX, bottom: maxY }
-        }
+    if (v.points && v.getBoundingBox) {
+        const box = v.getBoundingBox()
+        return { left: box.x1, top: box.y1, right: box.x2, bottom: box.y2 }
     }
     // Last resort: use left/top even if width/height are 0
     if (v.left !== undefined && v.top !== undefined) {
@@ -426,51 +415,15 @@ function fitFrameToViews(diagram, margin) {
     }
 }
 
-/**
- * Clear stale waypoints on an edge view and set a minimal 2-point path
- * between tail and head centers. Uses the memento/diff/operationBuilder
- * pattern for undo support.
- *
- * @param {Object} edgeView - The edge view whose waypoints should be cleared
- */
+// Use the v8 engine to make the new path undoable.
 function clearEdgeWaypoints(edgeView) {
-    if (!edgeView || !edgeView.tail || !edgeView.head) return
-    if (!edgeView.points || typeof edgeView.points.clear !== 'function') return
-
-    const tailView = edgeView.tail
-    const headView = edgeView.head
-
-    // Get center points of endpoints
-    const tailCenter = tailView.getCenter ? tailView.getCenter() : null
-    const headCenter = headView.getCenter ? headView.getCenter() : null
-    if (!tailCenter || !headCenter) return
-
-    // Store memento for undo support
-    const memento = {}
-    edgeView.assignTo(memento)
-
-    // Clear and set minimal 2-point path
-    edgeView.points.clear()
-    edgeView.points.add(tailCenter)
-    edgeView.points.add(headCenter)
-
-    // Compute diffs between modified and original state
-    const diffs = edgeView.diff(memento)
-
-    // Restore original state
-    edgeView.assignFrom(memento)
-
-    // Apply diffs via operation builder (undoable)
-    if (diffs && diffs.length > 0) {
-        const operationBuilder = app.repository.getOperationBuilder()
-        operationBuilder.begin('clear edge waypoints')
-        for (let i = 0; i < diffs.length; i++) {
-            const d = diffs[i]
-            operationBuilder.fieldAssign(d.elem, d.f, d.n)
-        }
-        operationBuilder.end()
-        app.repository.doOperation(operationBuilder.getOperation())
+    if (!edgeView || !edgeView.tail || !edgeView.head || !edgeView.points) return
+    const points = new type.Points()
+    for (const endpoint of [edgeView.tail, edgeView.head]) {
+        const box = endpoint.getBoundingBox()
+        points.add(new type.Point((box.x1 + box.x2) / 2, (box.y1 + box.y2) / 2))
     }
+    app.engine.modifyEdge(edgeView, points)
 }
 
 // ============================================================

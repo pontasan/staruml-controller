@@ -1,15 +1,32 @@
 {
   "name": "staruml-controller",
   "title": "StarUML Controller",
-  "description": "Remote control StarUML diagrams (ERD, UML, BPMN, C4, SysML, and more) via HTTP REST API",
+  "description": "Remote control StarUML diagrams (ERD, UML, BPMN, C4, SysML, and more) through the StarUML 8.1 API",
   "homepage": "https://github.com/pontasan/staruml-controller",
-  "version": "2.0.0",
-  "keywords": ["erd", "uml", "bpmn", "c4", "sysml", "http", "server", "remote", "controller", "rest-api", "automation"],
+  "version": "3.0.0",
+  "keywords": [
+    "erd",
+    "uml",
+    "bpmn",
+    "c4",
+    "sysml",
+    "http",
+    "server",
+    "remote",
+    "controller",
+    "rest-api",
+    "automation"
+  ],
   "author": {
     "name": "StarUML Controller"
   },
   "license": "MIT",
   "engines": {
-    "staruml": ">=6.0.0"
+    "staruml": ">=8.1.0"
+  },
+  "scripts": {
+    "build": "node scripts/build-extension.js",
+    "start": "node bridge/server.js",
+    "test": "node --test test/*.test.js"
   }
 }

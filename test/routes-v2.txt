@@ -1,0 +1,376 @@
+/api/activity/actions GET POST
+/api/activity/actions/:id DELETE GET PUT
+/api/activity/actions/:id/output-pins GET POST
+/api/activity/actions/:id/pins GET POST
+/api/activity/activity-interrupts GET POST
+/api/activity/activity-interrupts/:id DELETE GET PUT
+/api/activity/control-flows GET POST
+/api/activity/control-flows/:id DELETE GET PUT
+/api/activity/control-nodes GET POST
+/api/activity/control-nodes/:id DELETE GET PUT
+/api/activity/diagrams GET POST
+/api/activity/diagrams/:id DELETE GET PUT
+/api/activity/exception-handlers GET POST
+/api/activity/exception-handlers/:id DELETE GET PUT
+/api/activity/object-flows GET POST
+/api/activity/object-flows/:id DELETE GET PUT
+/api/activity/object-nodes GET POST
+/api/activity/object-nodes/:id DELETE GET PUT
+/api/activity/partitions GET POST
+/api/activity/partitions/:id DELETE GET PUT
+/api/activity/regions GET POST
+/api/activity/regions/:id DELETE GET PUT
+/api/aws/arrows GET POST
+/api/aws/arrows/:id DELETE GET PUT
+/api/aws/diagrams GET POST
+/api/aws/diagrams/:id DELETE GET PUT
+/api/aws/elements GET POST
+/api/aws/elements/:id DELETE GET PUT
+/api/azure/connectors GET POST
+/api/azure/connectors/:id DELETE GET PUT
+/api/azure/diagrams GET POST
+/api/azure/diagrams/:id DELETE GET PUT
+/api/azure/elements GET POST
+/api/azure/elements/:id DELETE GET PUT
+/api/bpmn/annotations GET POST
+/api/bpmn/annotations/:id DELETE GET PUT
+/api/bpmn/associations GET POST
+/api/bpmn/associations/:id DELETE GET PUT
+/api/bpmn/choreographies GET POST
+/api/bpmn/choreographies/:id DELETE GET PUT
+/api/bpmn/conversation-links GET POST
+/api/bpmn/conversation-links/:id DELETE GET PUT
+/api/bpmn/conversations GET POST
+/api/bpmn/conversations/:id DELETE GET PUT
+/api/bpmn/data-associations GET POST
+/api/bpmn/data-associations/:id DELETE GET PUT
+/api/bpmn/data-objects GET POST
+/api/bpmn/data-objects/:id DELETE GET PUT
+/api/bpmn/diagrams GET POST
+/api/bpmn/diagrams/:id DELETE GET PUT
+/api/bpmn/events GET POST
+/api/bpmn/events/:id DELETE GET PUT
+/api/bpmn/events/:id/event-definitions GET POST
+/api/bpmn/gateways GET POST
+/api/bpmn/gateways/:id DELETE GET PUT
+/api/bpmn/message-flows GET POST
+/api/bpmn/message-flows/:id DELETE GET PUT
+/api/bpmn/message-links GET POST
+/api/bpmn/message-links/:id DELETE GET PUT
+/api/bpmn/participants GET POST
+/api/bpmn/participants/:id DELETE GET PUT
+/api/bpmn/participants/:id/lanes GET POST
+/api/bpmn/sequence-flows GET POST
+/api/bpmn/sequence-flows/:id DELETE GET PUT
+/api/bpmn/sub-processes GET POST
+/api/bpmn/sub-processes/:id DELETE GET PUT
+/api/bpmn/tasks GET POST
+/api/bpmn/tasks/:id DELETE GET PUT
+/api/c4/diagrams GET POST
+/api/c4/diagrams/:id DELETE GET PUT
+/api/c4/elements GET POST
+/api/c4/elements/:id DELETE GET PUT
+/api/c4/relationships GET POST
+/api/c4/relationships/:id DELETE GET PUT
+/api/class/associations GET POST
+/api/class/associations/:id DELETE GET PUT
+/api/class/classes GET POST
+/api/class/classes/:id DELETE GET PUT
+/api/class/classes/:id/attributes GET POST
+/api/class/classes/:id/operations GET POST
+/api/class/classes/:id/receptions GET POST
+/api/class/classes/:id/template-parameters GET POST
+/api/class/data-types GET POST
+/api/class/data-types/:id DELETE GET PUT
+/api/class/dependencies GET POST
+/api/class/dependencies/:id DELETE GET PUT
+/api/class/diagrams GET POST
+/api/class/diagrams/:id DELETE GET PUT
+/api/class/enumerations GET POST
+/api/class/enumerations/:id DELETE GET PUT
+/api/class/enumerations/:id/literals GET POST
+/api/class/generalizations GET POST
+/api/class/generalizations/:id DELETE GET PUT
+/api/class/interface-realizations GET POST
+/api/class/interface-realizations/:id DELETE GET PUT
+/api/class/interfaces GET POST
+/api/class/interfaces/:id DELETE GET PUT
+/api/class/interfaces/:id/attributes GET POST
+/api/class/interfaces/:id/operations GET POST
+/api/class/packages GET POST
+/api/class/packages/:id DELETE GET PUT
+/api/class/realizations GET POST
+/api/class/realizations/:id DELETE GET PUT
+/api/class/template-bindings GET POST
+/api/class/template-bindings/:id DELETE GET PUT
+/api/communication/connectors GET POST
+/api/communication/connectors/:id DELETE GET PUT
+/api/communication/diagrams GET POST
+/api/communication/diagrams/:id DELETE GET PUT
+/api/communication/lifelines GET POST
+/api/communication/lifelines/:id DELETE GET PUT
+/api/component/artifacts GET POST
+/api/component/artifacts/:id DELETE GET PUT
+/api/component/component-realizations GET POST
+/api/component/component-realizations/:id DELETE GET PUT
+/api/component/components GET POST
+/api/component/components/:id DELETE GET PUT
+/api/component/dependencies GET POST
+/api/component/dependencies/:id DELETE GET PUT
+/api/component/diagrams GET POST
+/api/component/diagrams/:id DELETE GET PUT
+/api/component/generalizations GET POST
+/api/component/generalizations/:id DELETE GET PUT
+/api/component/interface-realizations GET POST
+/api/component/interface-realizations/:id DELETE GET PUT
+/api/composite/collaboration-uses GET POST
+/api/composite/collaboration-uses/:id DELETE GET PUT
+/api/composite/collaborations GET POST
+/api/composite/collaborations/:id DELETE GET PUT
+/api/composite/dependencies GET POST
+/api/composite/dependencies/:id DELETE GET PUT
+/api/composite/diagrams GET POST
+/api/composite/diagrams/:id DELETE GET PUT
+/api/composite/parts GET POST
+/api/composite/parts/:id DELETE GET PUT
+/api/composite/ports GET POST
+/api/composite/ports/:id DELETE GET PUT
+/api/composite/realizations GET POST
+/api/composite/realizations/:id DELETE GET PUT
+/api/composite/role-bindings GET POST
+/api/composite/role-bindings/:id DELETE GET PUT
+/api/deployment/artifact-instances GET POST
+/api/deployment/artifact-instances/:id DELETE GET PUT
+/api/deployment/artifacts GET POST
+/api/deployment/artifacts/:id DELETE GET PUT
+/api/deployment/communication-paths GET POST
+/api/deployment/communication-paths/:id DELETE GET PUT
+/api/deployment/component-instances GET POST
+/api/deployment/component-instances/:id DELETE GET PUT
+/api/deployment/dependencies GET POST
+/api/deployment/dependencies/:id DELETE GET PUT
+/api/deployment/deployments GET POST
+/api/deployment/deployments/:id DELETE GET PUT
+/api/deployment/diagrams GET POST
+/api/deployment/diagrams/:id DELETE GET PUT
+/api/deployment/node-instances GET POST
+/api/deployment/node-instances/:id DELETE GET PUT
+/api/deployment/nodes GET POST
+/api/deployment/nodes/:id DELETE GET PUT
+/api/dfd/data-flows GET POST
+/api/dfd/data-flows/:id DELETE GET PUT
+/api/dfd/data-stores GET POST
+/api/dfd/data-stores/:id DELETE GET PUT
+/api/dfd/diagrams GET POST
+/api/dfd/diagrams/:id DELETE GET PUT
+/api/dfd/external-entities GET POST
+/api/dfd/external-entities/:id DELETE GET PUT
+/api/dfd/processes GET POST
+/api/dfd/processes/:id DELETE GET PUT
+/api/diagrams GET POST
+/api/diagrams/:id DELETE GET PUT
+/api/diagrams/:id/create-view-of POST
+/api/diagrams/:id/elements GET POST
+/api/diagrams/:id/export POST
+/api/diagrams/:id/free-lines GET POST
+/api/diagrams/:id/layout POST
+/api/diagrams/:id/link-object POST
+/api/diagrams/:id/note-links GET POST
+/api/diagrams/:id/notes GET POST
+/api/diagrams/:id/open POST
+/api/diagrams/:id/relations POST
+/api/diagrams/:id/shapes GET POST
+/api/diagrams/:id/views GET
+/api/diagrams/:id/zoom PUT
+/api/diagrams/generate POST
+/api/elements/:id DELETE GET PUT
+/api/elements/:id/children POST
+/api/elements/:id/relationships GET
+/api/elements/:id/relocate PUT
+/api/elements/:id/reorder PUT
+/api/elements/:id/tags GET POST
+/api/elements/:id/views GET
+/api/erd/columns/:id DELETE GET PUT
+/api/erd/data-models GET POST
+/api/erd/data-models/:id DELETE GET PUT
+/api/erd/diagrams GET POST
+/api/erd/diagrams/:id DELETE GET PUT
+/api/erd/entities GET POST
+/api/erd/entities/:id DELETE GET PUT
+/api/erd/entities/:id/columns GET POST
+/api/erd/entities/:id/indexes GET POST
+/api/erd/entities/:id/sequences GET POST
+/api/erd/indexes/:id DELETE GET PUT
+/api/erd/postgresql/ddl POST
+/api/erd/relationships GET POST
+/api/erd/relationships/:id DELETE GET PUT
+/api/erd/sequences/:id DELETE GET PUT
+/api/flowchart/diagrams GET POST
+/api/flowchart/diagrams/:id DELETE GET PUT
+/api/flowchart/flows GET POST
+/api/flowchart/flows/:id DELETE GET PUT
+/api/flowchart/nodes GET POST
+/api/flowchart/nodes/:id DELETE GET PUT
+/api/free-lines/:id DELETE
+/api/gcp/diagrams GET POST
+/api/gcp/diagrams/:id DELETE GET PUT
+/api/gcp/elements GET POST
+/api/gcp/elements/:id DELETE GET PUT
+/api/gcp/paths GET POST
+/api/gcp/paths/:id DELETE GET PUT
+/api/infoflow/diagrams GET POST
+/api/infoflow/diagrams/:id DELETE GET PUT
+/api/infoflow/info-items GET POST
+/api/infoflow/info-items/:id DELETE GET PUT
+/api/infoflow/information-flows GET POST
+/api/infoflow/information-flows/:id DELETE GET PUT
+/api/mermaid/import POST
+/api/mindmap/diagrams GET POST
+/api/mindmap/diagrams/:id DELETE GET PUT
+/api/mindmap/edges GET POST
+/api/mindmap/edges/:id DELETE GET PUT
+/api/mindmap/nodes GET POST
+/api/mindmap/nodes/:id DELETE GET PUT
+/api/note-links/:id DELETE
+/api/notes/:id DELETE GET PUT
+/api/object/diagrams GET POST
+/api/object/diagrams/:id DELETE GET PUT
+/api/object/links GET POST
+/api/object/links/:id DELETE GET PUT
+/api/object/objects GET POST
+/api/object/objects/:id DELETE GET PUT
+/api/object/objects/:id/slots GET POST
+/api/overview/control-flows GET POST
+/api/overview/control-flows/:id DELETE GET PUT
+/api/overview/control-nodes GET POST
+/api/overview/control-nodes/:id DELETE GET PUT
+/api/overview/diagrams GET POST
+/api/overview/diagrams/:id DELETE GET PUT
+/api/overview/interaction-uses GET POST
+/api/overview/interaction-uses/:id DELETE GET PUT
+/api/overview/interactions GET POST
+/api/overview/interactions/:id DELETE GET PUT
+/api/profile/diagrams GET POST
+/api/profile/diagrams/:id DELETE GET PUT
+/api/profile/extensions GET POST
+/api/profile/extensions/:id DELETE GET PUT
+/api/profile/metaclasses GET POST
+/api/profile/metaclasses/:id DELETE GET PUT
+/api/profile/profiles GET POST
+/api/profile/profiles/:id DELETE GET PUT
+/api/profile/stereotypes GET POST
+/api/profile/stereotypes/:id DELETE GET PUT
+/api/profile/stereotypes/:id/attributes GET POST
+/api/profile/stereotypes/:id/operations GET POST
+/api/project/close POST
+/api/project/export POST
+/api/project/export-all POST
+/api/project/export-doc POST
+/api/project/import POST
+/api/project/new POST
+/api/project/open POST
+/api/project/save POST
+/api/redo POST
+/api/search GET
+/api/seq/combined-fragments/:id DELETE GET PUT
+/api/seq/combined-fragments/:id/operands GET POST
+/api/seq/diagrams GET POST
+/api/seq/diagrams/:id DELETE GET PUT
+/api/seq/interaction-uses/:id DELETE GET PUT
+/api/seq/interactions GET POST
+/api/seq/interactions/:id DELETE GET PUT
+/api/seq/interactions/:id/combined-fragments GET POST
+/api/seq/interactions/:id/interaction-uses GET POST
+/api/seq/interactions/:id/lifelines GET POST
+/api/seq/interactions/:id/messages GET POST
+/api/seq/interactions/:id/state-invariants GET POST
+/api/seq/lifelines/:id DELETE GET PUT
+/api/seq/messages/:id DELETE GET PUT
+/api/seq/operands/:id DELETE GET PUT
+/api/seq/state-invariants/:id DELETE GET PUT
+/api/shapes/:id DELETE GET PUT
+/api/statemachine/diagrams GET POST
+/api/statemachine/diagrams/:id DELETE GET PUT
+/api/statemachine/final-states GET POST
+/api/statemachine/final-states/:id DELETE GET PUT
+/api/statemachine/pseudostates GET POST
+/api/statemachine/pseudostates/:id DELETE GET PUT
+/api/statemachine/states GET POST
+/api/statemachine/states/:id DELETE GET PUT
+/api/statemachine/states/:id/regions GET POST
+/api/statemachine/transitions GET POST
+/api/statemachine/transitions/:id DELETE GET PUT
+/api/status GET
+/api/sysml/blocks GET POST
+/api/sysml/blocks/:id DELETE GET PUT
+/api/sysml/blocks/:id/flow-properties GET POST
+/api/sysml/blocks/:id/operations GET POST
+/api/sysml/blocks/:id/properties GET POST
+/api/sysml/conforms GET POST
+/api/sysml/conforms/:id DELETE GET PUT
+/api/sysml/connectors GET POST
+/api/sysml/connectors/:id DELETE GET PUT
+/api/sysml/copies GET POST
+/api/sysml/copies/:id DELETE GET PUT
+/api/sysml/derive-reqts GET POST
+/api/sysml/derive-reqts/:id DELETE GET PUT
+/api/sysml/diagrams GET POST
+/api/sysml/diagrams/:id DELETE GET PUT
+/api/sysml/exposes GET POST
+/api/sysml/exposes/:id DELETE GET PUT
+/api/sysml/parts GET POST
+/api/sysml/parts/:id DELETE GET PUT
+/api/sysml/refines GET POST
+/api/sysml/refines/:id DELETE GET PUT
+/api/sysml/requirements GET POST
+/api/sysml/requirements/:id DELETE GET PUT
+/api/sysml/satisfies GET POST
+/api/sysml/satisfies/:id DELETE GET PUT
+/api/sysml/stakeholders GET POST
+/api/sysml/stakeholders/:id DELETE GET PUT
+/api/sysml/verifies GET POST
+/api/sysml/verifies/:id DELETE GET PUT
+/api/sysml/viewpoints GET POST
+/api/sysml/viewpoints/:id DELETE GET PUT
+/api/sysml/views GET POST
+/api/sysml/views/:id DELETE GET PUT
+/api/tags/:id DELETE GET PUT
+/api/timing/diagrams GET POST
+/api/timing/diagrams/:id DELETE GET PUT
+/api/timing/lifelines GET POST
+/api/timing/lifelines/:id DELETE GET PUT
+/api/timing/time-segments GET POST
+/api/timing/time-segments/:id DELETE GET PUT
+/api/timing/timing-states GET POST
+/api/timing/timing-states/:id DELETE GET PUT
+/api/undo POST
+/api/usecase/actors GET POST
+/api/usecase/actors/:id DELETE GET PUT
+/api/usecase/associations GET POST
+/api/usecase/associations/:id DELETE GET PUT
+/api/usecase/dependencies GET POST
+/api/usecase/dependencies/:id DELETE GET PUT
+/api/usecase/diagrams GET POST
+/api/usecase/diagrams/:id DELETE GET PUT
+/api/usecase/extends GET POST
+/api/usecase/extends/:id DELETE GET PUT
+/api/usecase/generalizations GET POST
+/api/usecase/generalizations/:id DELETE GET PUT
+/api/usecase/includes GET POST
+/api/usecase/includes/:id DELETE GET PUT
+/api/usecase/subjects GET POST
+/api/usecase/subjects/:id DELETE GET PUT
+/api/usecase/use-cases GET POST
+/api/usecase/use-cases/:id DELETE GET PUT
+/api/usecase/use-cases/:id/extension-points GET POST
+/api/validate POST
+/api/views/:id PUT
+/api/views/:id/reconnect PUT
+/api/views/:id/style PUT
+/api/views/align POST
+/api/wireframe/diagrams GET POST
+/api/wireframe/diagrams/:id DELETE GET PUT
+/api/wireframe/frames GET POST
+/api/wireframe/frames/:id DELETE GET PUT
+/api/wireframe/widgets GET POST
+/api/wireframe/widgets/:id DELETE GET PUT

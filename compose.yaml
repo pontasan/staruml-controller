@@ -1,0 +1,18 @@
+services:
+  controller:
+    build: .
+    init: true
+    environment:
+      - STARUML_DOCKER_DESKTOP=1
+      - STARUML_PORT
+      - STARUML_API_PORT
+      - STARUML_PASSWORD
+    ports:
+      - "127.0.0.1:${STARUML_PORT:-12345}:${STARUML_PORT:-12345}"
+    volumes:
+      - "${STARUML_PROJECTS:-./projects}:/projects"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

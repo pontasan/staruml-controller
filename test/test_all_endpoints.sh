@@ -3,17 +3,17 @@
 # StarUML Controller - Full Endpoint Integration Test
 #
 # Prerequisites:
-#   - StarUML running with StarUML Controller extension
-#   - Server started (Tools > StarUML Controller > Start Server)
+#   - StarUML 8.1+ running with a disposable project
+#   - Controller started with npm start
 #   - Default port 12345 (or set PORT env var)
 #   - STARUML_PASSWORD set to the password entered at server start
 #
 # Usage:
-#   STARUML_PASSWORD=<password> bash test/test_all_endpoints.sh
-#   STARUML_PASSWORD=<password> PORT=3000 bash test/test_all_endpoints.sh
+#   STARUML_DISPOSABLE=1 STARUML_PASSWORD=<password> bash test/test_all_endpoints.sh
+#   STARUML_DISPOSABLE=1 STARUML_PASSWORD=<password> PORT=3000 bash test/test_all_endpoints.sh
 #
 
-BASE="http://localhost:${PORT:-12345}"
+BASE="http://127.0.0.1:${PORT:-12345}"
 
 if [ -z "$STARUML_PASSWORD" ]; then
     echo "ERROR: STARUML_PASSWORD is not set."
@@ -76,20 +76,46 @@ print('OK')
     fi
 }
 
+# Require persisted fields where a factory can fail without throwing an exception.
+check_field() {
+    local value
+    value=$(printf '%s' "$2" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][sys.argv[1]])' "$3" 2>/dev/null)
+    if [ "$value" = "$4" ]; then
+        check "$1" "$2"
+    else
+        check "$1" "{\"success\":false,\"error\":\"Missing or incorrect $3\"}"
+    fi
+}
+
 # Extract _id from API response
 getid() { echo "$1" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['_id'])" 2>/dev/null; }
 
 # Verify server is reachable
 echo "Connecting to $BASE ..."
 STATUS=$(curl -s --connect-timeout 3 $BASE/api/status)
-if [ -z "$STATUS" ]; then
-    echo "ERROR: Cannot connect to StarUML Controller at $BASE"
-    echo "Make sure StarUML is running and the server is started."
+if ! printf '%s' "$STATUS" | python3 -c "import sys,json; sys.exit(not json.load(sys.stdin).get('success'))"; then
+    echo "ERROR: Check that the server is running and STARUML_PASSWORD is correct."
     exit 1
 fi
-echo "Connected. Saving project snapshot for restore..."
-SNAPSHOT="/tmp/test_staruml_snapshot_$$.mdj"
-curl -s -X POST $BASE/api/project/save -H "Content-Type: application/json" -d "{\"path\":\"$SNAPSHOT\"}" > /dev/null
+if [ "$STARUML_DISPOSABLE" != 1 ]; then
+    echo "Use a disposable project and set STARUML_DISPOSABLE=1. Restoring a snapshot loses undo history."
+    exit 2
+fi
+TEST_DIR=$(mktemp -d /tmp/staruml-test.XXXXXXXX) || exit 1
+SNAPSHOT="$TEST_DIR/snapshot.mdj"
+project_file() {
+    curl -fsS -X POST "$BASE/api/project/$1" -H 'Content-Type: application/json' -d "{\"path\":\"$2\"}"
+}
+if ! project_file save "$SNAPSHOT" > /dev/null || [ ! -s "$SNAPSHOT" ]; then
+    echo "Snapshot failed. No tests run."
+    exit 1
+fi
+# Run against a clean model even if the disposable project contains previous test data.
+printf '%s' '{"_type":"Project","_id":"testProject","name":"ControllerTests"}' > "$TEST_DIR/empty.mdj"
+if ! project_file open "$TEST_DIR/empty.mdj" > /dev/null; then
+    echo "Could not load test model. Snapshot retained at $SNAPSHOT"
+    exit 1
+fi
 echo "Starting tests..."
 echo ""
 
@@ -379,14 +405,15 @@ check "200.gen_create_shape(Rect)" "$R"
 SHAPE_ID=$(getid "$R")
 
 check "201.gen_list_shapes" "$(curl -s $BASE/api/diagrams/$(enc $DG_ID)/shapes)"
-check "202.gen_get_shape" "$(curl -s $BASE/api/shapes/$(enc $SHAPE_ID))"
-check "203.gen_update_shape" "$(curl -s -X PUT $BASE/api/shapes/$(enc $SHAPE_ID) -H "Content-Type: application/json" -d '{"text":"UpdatedRect"}')"
+check_field "202.gen_get_shape" "$(curl -s $BASE/api/shapes/$(enc $SHAPE_ID))" text TestRect
+check_field "203.gen_update_shape" "$(curl -s -X PUT $BASE/api/shapes/$(enc $SHAPE_ID) -H "Content-Type: application/json" -d '{"text":"UpdatedRect"}')" text UpdatedRect
 check "204.gen_delete_shape" "$(curl -s -X DELETE $BASE/api/shapes/$(enc $SHAPE_ID))"
 
 # =============================
-# Generic: Diagram Export (3)
+# Generic: Diagram Export (4)
 # =============================
 check_file "92.gen_export_png" "$(curl -s -X POST $BASE/api/diagrams/$(enc $DG_ID)/export -H "Content-Type: application/json" -d '{"format":"png"}')" base64 "data[:4] == b'\x89PNG'"
+
 check_file "93.gen_export_svg" "$(curl -s -X POST $BASE/api/diagrams/$(enc $DG_ID)/export -H "Content-Type: application/json" -d '{"format":"svg"}')" utf8 "b'<svg' in data"
 R=$(curl -s -X POST $BASE/api/diagrams/$(enc $DG_ID)/export -H 'Content-Type: application/json' \
   -d "{\"format\":\"jpeg\"}")
@@ -556,11 +583,11 @@ check "138.gen_create_relation(UMLControlFlow)" "$R"
 # Child elements: UMLInputPin / UMLOutputPin on UMLAction (2)
 R=$(curl -s -X POST $BASE/api/elements/$(enc $GD_ACTION_MID)/children -H "Content-Type: application/json" \
   -d '{"type":"UMLInputPin","name":"dataIn"}')
-check "138a.gen_create_child(UMLInputPin)" "$R"
+check_field "138a.gen_create_child(UMLInputPin)" "$R" name dataIn
 
 R=$(curl -s -X POST $BASE/api/elements/$(enc $GD_ACTION_MID)/children -H "Content-Type: application/json" \
   -d '{"type":"UMLOutputPin","name":"dataOut"}')
-check "138b.gen_create_child(UMLOutputPin)" "$R"
+check_field "138b.gen_create_child(UMLOutputPin)" "$R" name dataOut
 
 # =============================
 # State Machine Diagram: create + pseudostate + state + transition (4)
@@ -615,6 +642,7 @@ GD_OBJ_DID=$(getid "$R")
 R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_OBJ_DID)/elements -H "Content-Type: application/json" \
   -d '{"type":"UMLObject","name":"user1"}')
 check "148.gen_create_element(UMLObject)" "$R"
+GD_OBJ1_MID=$(echo "$R" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['modelId'])")
 
 # =============================
 # Communication Diagram: create + lifeline (2)
@@ -906,11 +934,20 @@ R=$(curl -s -X POST $BASE/api/mermaid/import -H "Content-Type: application/json"
 check "263.gen_mermaid_import" "$R"
 
 # =============================
-# Diagram Generator: POST /api/diagrams/generate (1)
+# Diagram Generator: verify each new diagram exists under the requested package.
 # =============================
-R=$(curl -s -X POST $BASE/api/diagrams/generate -H "Content-Type: application/json" \
-  -d '{"type":"overview"}')
-check "264.gen_diagram_generator" "$R"
+for KIND in overview overview-expanded type-hierarchy package-structure; do
+    BEFORE=$(curl -s "$BASE/api/diagrams" | python3 -c 'import json,sys; print(json.dumps([x["_id"] for x in json.load(sys.stdin)["data"]]))')
+    R=$(curl -s -X POST "$BASE/api/diagrams/generate" -H "Content-Type: application/json" \
+        -d "{\"type\":\"$KIND\",\"parentId\":\"$GD_PKG_MID\"}")
+    GENERATED_ID=$(getid "$R")
+    if [ -n "$GENERATED_ID" ] && python3 -c 'import json,sys; sys.exit(sys.argv[1] in json.loads(sys.argv[2]))' "$GENERATED_ID" "$BEFORE"; then
+        DETAIL=$(curl -s "$BASE/api/diagrams/$(enc "$GENERATED_ID")")
+        check_field "264.gen_diagram_generator($KIND)" "$DETAIL" _parentId "$GD_PKG_MID"
+    else
+        check "264.gen_diagram_generator($KIND)" '{"success":false,"error":"No new diagram ID"}'
+    fi
+done
 
 # =============================
 # Reorder Element: PUT /api/elements/:id/reorder (1)
@@ -935,27 +972,13 @@ LOST_MSG_ID=$(getid "$R")
 # =============================
 # BPMN Event Definition child: POST /api/elements/:id/children (1)
 # =============================
-# Get the BPMN start event ID from the BPMN diagram
-GD_BPMN_SE_MID=""
-if [ -n "$GD_BPMN_DID" ]; then
-  R=$(curl -s "$BASE/api/diagrams/$(enc $GD_BPMN_DID)/elements")
-  GD_BPMN_SE_MID=$(echo "$R" | python3 -c "
-import sys,json
-d=json.load(sys.stdin).get('data',[])
-for e in d:
-  if e.get('_type','')=='BPMNStartEvent':
-    print(e['_id'])
-    break
-" 2>/dev/null)
-fi
-if [ -n "$GD_BPMN_SE_MID" ]; then
-  R=$(curl -s -X POST $BASE/api/elements/$(enc $GD_BPMN_SE_MID)/children -H "Content-Type: application/json" \
-    -d '{"type":"BPMNTimerEventDefinition"}')
-  check "268.gen_create_child(BPMNTimerEventDefinition)" "$R"
-else
-  echo "SKIP 268.gen_create_child(BPMNTimerEventDefinition) - no BPMNStartEvent found"
-  TOTAL_RESULTS="${TOTAL_RESULTS}SKIP 268.gen_create_child(BPMNTimerEventDefinition)\n"
-fi
+R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_BPMN_DID)/elements -H "Content-Type: application/json" \
+  -d '{"type":"BPMNStartEvent","name":"Start"}')
+check "268a.gen_create_element(BPMNStartEvent)" "$R"
+GD_BPMN_SE_MID=$(echo "$R" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['modelId'])")
+R=$(curl -s -X POST $BASE/api/elements/$(enc $GD_BPMN_SE_MID)/children -H "Content-Type: application/json" \
+  -d '{"type":"BPMNTimerEventDefinition"}')
+check "268.gen_create_child(BPMNTimerEventDefinition)" "$R"
 
 # =============================
 # UMLFrame shape: POST /api/diagrams/:id/shapes (1)
@@ -974,37 +997,13 @@ check "269a.gen_style_autoResize_stereotypeDisplay" "$R"
 # =============================
 # UMLLinkObject: POST /api/diagrams/:id/link-object (1)
 # =============================
-# Create on object diagram using two existing objects
-GD_OBJ2_MID=""
-GD_OBJ_DID_VAR=""
-# Look for the object diagram created earlier
-if [ -n "$GD_OBJ_DID" ]; then
-  # Create a second object for the link
-  R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_OBJ_DID)/elements -H "Content-Type: application/json" \
-    -d '{"type":"UMLObject","name":"obj2","x1":300,"y1":100,"x2":400,"y2":150}')
-  GD_OBJ2_MID=$(echo "$R" | python3 -c "import sys,json; print(json.load(sys.stdin).get('data',{}).get('modelId',''))" 2>/dev/null)
-  # Get first object on the diagram
-  R=$(curl -s "$BASE/api/diagrams/$(enc $GD_OBJ_DID)/elements")
-  GD_OBJ1_MID=$(echo "$R" | python3 -c "
-import sys,json
-d=json.load(sys.stdin).get('data',[])
-for e in d:
-  if e.get('_type','')=='UMLObject':
-    print(e['_id'])
-    break
-" 2>/dev/null)
-  if [ -n "$GD_OBJ1_MID" ] && [ -n "$GD_OBJ2_MID" ]; then
-    R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_OBJ_DID)/link-object -H "Content-Type: application/json" \
-      -d "{\"name\":\"TestLinkObj\",\"sourceId\":\"$GD_OBJ1_MID\",\"targetId\":\"$GD_OBJ2_MID\"}")
-    check "269b.gen_create_link_object" "$R"
-  else
-    echo "SKIP 269b.gen_create_link_object - objects not found"
-    TOTAL_RESULTS="${TOTAL_RESULTS}SKIP 269b.gen_create_link_object\n"
-  fi
-else
-  echo "SKIP 269b.gen_create_link_object - no object diagram"
-  TOTAL_RESULTS="${TOTAL_RESULTS}SKIP 269b.gen_create_link_object\n"
-fi
+R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_OBJ_DID)/elements -H "Content-Type: application/json" \
+  -d '{"type":"UMLObject","name":"obj2","x1":300,"y1":100,"x2":400,"y2":150}')
+check "269b1.gen_create_element(UMLObject)" "$R"
+GD_OBJ2_MID=$(echo "$R" | python3 -c "import sys,json; print(json.load(sys.stdin)['data']['modelId'])")
+R=$(curl -s -X POST $BASE/api/diagrams/$(enc $GD_OBJ_DID)/link-object -H "Content-Type: application/json" \
+  -d "{\"name\":\"TestLinkObj\",\"sourceId\":\"$GD_OBJ1_MID\",\"targetId\":\"$GD_OBJ2_MID\"}")
+check_field "269b.gen_create_link_object" "$R" name TestLinkObj
 
 # =============================
 # Export Doc: POST /api/project/export-doc (1)
@@ -1012,6 +1011,7 @@ fi
 R=$(curl -s -X POST $BASE/api/project/export-doc -H "Content-Type: application/json" \
   -d '{"format":"html"}')
 check "269c.gen_export_doc_html" "$R"
+printf '%s' "$R" | python3 -c 'import sys,json; assert any(f["path"] == "index.html" and "<html" in f["content"].lower() for f in json.load(sys.stdin)["data"]["files"])' || exit 1
 
 # =============================
 # Cleanup new diagrams: DELETE (9)
@@ -1074,8 +1074,8 @@ check "181.erd_delete_data_model" "$(curl -s -X DELETE $BASE/api/erd/data-models
 # =============================
 # Project: save, open (2)
 # =============================
-check "182.save_project" "$(curl -s -X POST $BASE/api/project/save -H "Content-Type: application/json" -d '{"path":"/tmp/test_staruml.mdj"}')"
-check "183.open_project" "$(curl -s -X POST $BASE/api/project/open -H "Content-Type: application/json" -d '{"path":"/tmp/test_staruml.mdj"}')"
+check "182.save_project" "$(project_file save "$TEST_DIR/roundtrip.mdj")"
+check "183.open_project" "$(project_file open "$TEST_DIR/roundtrip.mdj")"
 
 # ============================================================
 # Family API Tests (factory-generated CRUD endpoints)
@@ -1552,10 +1552,12 @@ check "468.ov_delete_diagram" "$(curl -s -X DELETE $BASE/api/overview/diagrams/$
 # =============================
 echo ""
 echo "Restoring project from snapshot..."
-curl -s -X POST $BASE/api/project/open -H "Content-Type: application/json" -d "{\"path\":\"$SNAPSHOT\"}" > /dev/null
-
-# Cleanup temp files
-rm -f /tmp/test_staruml.mdj "$SNAPSHOT"
+if ! project_file open "$SNAPSHOT" > /dev/null; then
+    echo "Restore failed. Snapshot retained at $SNAPSHOT"
+    exit 1
+fi
+rm -f "$TEST_DIR/empty.mdj" "$TEST_DIR/roundtrip.mdj" "$SNAPSHOT"
+rmdir "$TEST_DIR"
 
 # =============================
 # Results

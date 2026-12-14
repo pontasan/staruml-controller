@@ -8,15 +8,19 @@
           "id": "tools.controller",
           "submenu": [
             {
-              "label": "Start Server...",
-              "id": "tools.controller.start",
-              "command": "controller:start-server"
+              "label": "Connection Status...",
+              "id": "tools.controller.setup",
+              "command": "controller:setup"
             },
-            { "type": "separator" },
             {
-              "label": "Stop Server",
-              "id": "tools.controller.stop",
-              "command": "controller:stop-server"
+              "label": "Pause Requests",
+              "id": "tools.controller.pause",
+              "command": "controller:pause"
+            },
+            {
+              "label": "Resume Requests",
+              "id": "tools.controller.resume",
+              "command": "controller:resume"
             }
           ]
         }

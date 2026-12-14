@@ -1,0 +1,8 @@
+*
+!package.json
+!api-handler.js
+!ddl-generator.js
+!handlers/
+!handlers/*.js
+!bridge/
+!bridge/*.js

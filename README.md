@@ -1,5 +1,131 @@
 # StarUML Controller
 
+[StarUML 8](#staruml-8) · [StarUML 7 and earlier](#staruml-7-and-earlier)
+
+## StarUML 8
+
+On StarUML 8.1.0 or later, the Controller 3 plugin is all you need. It runs inside StarUML and uses the built-in HTTP API.
+
+1. In Tools > Extension Manager > Install From URL, enter the URL of the Controller 3 ZIP for StarUML 8.
+2. Restart StarUML and open your project. Tools > StarUML Controller > Connection Status shows the API port (default `58321`).
+3. Give the instructions below to an agent that can send HTTP requests on the same machine. Approve the access request in StarUML when prompted.
+
+### AI agent instructions for StarUML 8
+
+Copy this block into your agent's instructions and supply the task separately.
+
+```md
+StarUML 8.1+, Controller 3, open project. Use StarUML's built-in HTTP API.
+Base http://127.0.0.1:58321 unless configured otherwise. Content-Type: application/json.
+POST /request_api_token {"appName":"StarUML Controller client"}. Await approval.
+Require response.success. Keep token = response.data in memory only. Never log it.
+POST /execute_script with Authorization: Bearer <token>. Renew once on HTTP 401.
+Use /api/* only as command arguments. Build the POST body with payload(method, path, body).
+const payload = (method, path, body = {}) => ({code: "JSON.stringify(app.commands.execute('controller:request', ...JSON.parse(" + JSON.stringify(JSON.stringify([method, path, body])) + ")))"})
+Require response.success && !response.data.error. Parse result = JSON.parse(JSON.parse(response.data.result)). Require result.success.
+First send payload("GET", "/api/status"). Require result.data.transport === "staruml-api". Use result.data.endpoints.
+List diagrams with payload("GET", "/api/diagrams"). Percent-encode IDs in paths only.
+Make only requested edits. Read back affected IDs. On failure report the operation and error. Never blindly retry writes.
+```
+
+Example task
+
+```md
+List the diagrams in the open project. Report each name, _type and _id. Make no changes.
+```
+
+### Native API
+
+The plugin provides 871 operations for diagram and model editing, search, layout, validation and PostgreSQL DDL generation. The [native API guide](docs/native.md) includes a working HTTP client, Script Console examples and file transfer instructions.
+
+StarUML handles authentication and script execution. If the agent cannot connect, check Preferences > API Server > Run on Start and restart StarUML after changing the setting. Pause Requests and Resume Requests affect controller commands only.
+
+Use `controller:snapshot` and `controller:load` to exchange MDJ data with a client. Loading replaces the open project without a save prompt. StarUML also provides `POST /get_diagram_image_by_id` for PNG and `POST /generate_diagram` for Mermaid. Clients that require the original REST URLs on port `12345` can use the optional bridge below.
+
+### Optional legacy REST bridge
+
+#### Docker without a host Node.js installation
+
+On Docker Desktop with Linux containers, run `docker compose up --build`. For native Docker Engine on Linux use `docker compose -f compose.linux.yaml up --build`. Allow access in StarUML. The controller is published on `127.0.0.1:12345`. Press Ctrl+C to stop it. The plugin cannot start Docker itself.
+
+MDJ paths are inside the container. For example, `/projects/example.mdj` maps to `./projects/example.mdj`. Use `STARUML_PROJECTS` to mount a different project directory. Grant the container user (UID 1000) write access to that directory. Files elsewhere in the container are not persistent. The supplied image supports PNG via the built-in API. JPEG, SVG, PDF and HTML require a StarUML CLI and are unavailable in the stock Docker image.
+
+#### Host Node.js 20+ alternative
+
+1. Open StarUML 8.1+ and check **Preferences > API Server**. Enable **Run on Start** and restart StarUML if you changed the setting. The default API port is `58321`.
+2. Clone or extract this repository. Run `npm start` in its directory, or double-click `start.command` on macOS. The bridge can also load its own copy of the controller commands.
+3. Allow **StarUML Controller** in StarUML’s access dialog. Keep the terminal open. It shows the controller address and a generated password if you did not set one.
+4. Set `STARUML_PASSWORD` in your REST client or shell to the same password. Verify the connection with the following command.
+
+```sh
+curl -H "Authorization: Bearer $STARUML_PASSWORD" http://127.0.0.1:12345/api/status
+```
+
+Press Ctrl+C to stop the bridge. In either mode, pause or resume controller requests from the extension menu.
+
+#### REST bridge configuration
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `STARUML_PASSWORD` | Random UUID per launch | REST password shared with the client. Use printable ASCII without leading or trailing spaces. |
+| `STARUML_PORT` | `12345` | Controller REST port |
+| `STARUML_API_PORT` | `58321` | Built-in StarUML API port |
+| `STARUML_CLI` | Platform default | Optional absolute path to the StarUML 8 executable for JPEG, SVG, PDF and HTML exports |
+
+The controller listens on IPv4 loopback. Each request requires `Authorization: Bearer <password>`. Missing or incorrect credentials return HTTP 401. The bridge keeps the separate StarUML API token in memory. All clients share the current project and undo history.
+
+#### Project files
+
+The bridge uses [StarUML serialization](https://docs.staruml.io/developing-extensions/scripting-api/) to save and open projects. Authenticated clients can read or replace regular `.mdj` files accessible to the bridge. Supply an absolute path. Saving writes a snapshot to a temporary file and then renames it to the destination. It does not update StarUML’s active filename or clear the modified flag. Opening a snapshot replaces the current model without a save prompt. Save changes first. Use **File > Save As** to associate a model with a file in StarUML.
+
+#### StarUML 8 limitations
+
+The [StarUML CLI](https://docs.staruml.io/user-guide/cli-command-line-interface/) renders JPEG, SVG, PDF and HTML from a private snapshot. The bridge removes temporary files after export. On macOS it prefers `/Applications/StarUML8.app/Contents/MacOS/StarUML` when installed alongside v7. Set `STARUML_CLI` if the CLI is installed elsewhere.
+
+The document endpoint supports HTML only. Validation checks IDs and references, since the native UML rule results are unavailable to scripts. Mermaid import uses the native target and does not accept `parentId`. Imported fragments must have IDs that are unique in the destination project.
+
+### Development
+
+After editing `extension.js`, `api-handler.js`, `handlers/`, `ddl-generator.js` or `package.json`, run `npm run build` and include the generated `main.js` in the release. Users install it directly.
+
+### Tests
+
+`npm test` runs isolated tests without touching an open StarUML project. `node test/live-v8.js` checks the running application, reads the diagram lists and verifies a temporary MDJ snapshot. Run the full integration suite only in a disposable project. It replaces the current model and loses the undo history. With the bridge running and `STARUML_PASSWORD` set, use `STARUML_DISPOSABLE=1 bash test/test_all_endpoints.sh`.
+
+#### Compatibility checks
+
+On macOS with StarUML 8.1.0, the native ZIP passed 426 controller checks in a disposable profile. Nine more checks used a test client for MDJ file transfer, built-in PNG and Mermaid APIs, and CLI exports. The 435 checks include verifying the ID and parent of each of the four generated diagram types. The unit suite compares the advertised endpoint list against [the Controller 2.0.0 fixture](test/routes-v2.txt) from commit `1220856` (877 method/path pairs). This checks route coverage. It does not establish identical behavior for every input or platform.
+
+---
+
+## StarUML 7 and earlier
+
+Use [StarUML Controller 2.0.0](https://github.com/pontasan/staruml-controller/tree/2.0.0) for StarUML 7. The installation, Start Server menu and password instructions below apply to that version.
+
+### AI agent instructions for StarUML 7 and earlier
+
+Start the server from Tools > StarUML Controller > Start Server and set `STARUML_PASSWORD` in the agent's environment. Copy this block into the agent's instructions.
+
+```md
+StarUML 6/7, Controller 2.0.0, open project. Use the Controller REST API directly.
+Base http://127.0.0.1:12345 unless configured otherwise.
+Read STARUML_PASSWORD from the environment. Send Authorization: Bearer <password> on every request.
+On connection refusal, ask the user to run Tools > StarUML Controller > Start Server.
+If unset or HTTP 401, ask the user to update STARUML_PASSWORD. Never request or print passwords in chat.
+First GET /api/status. Use data.endpoints for supported methods and paths.
+GET /api/diagrams for IDs. Percent-encode IDs in paths only. Send JSON bodies with Content-Type: application/json.
+Require HTTP 2xx and success === true. On failure report the operation and error.
+Make only requested edits. Read back affected IDs. Never blindly retry writes.
+```
+
+Example task
+
+```md
+List the diagrams in the open project. Report each name, _type and _id. Make no changes.
+```
+
+### Overview
+
 A [StarUML](https://staruml.io/) extension that exposes full diagram CRUD operations for all StarUML diagram types via an HTTP REST API.
 
 Supports UML (class, sequence, use case, activity, state machine, component, deployment, object, communication, composite structure, timing, interaction overview, information flow, profile), BPMN, C4, SysML, Wireframe, MindMap, AWS, Azure, GCP, Flowchart, DFD, and ERD.
@@ -24,17 +150,17 @@ Designed for integration with AI tools such as Claude Code (via MCP) to programm
   <em>An AI tool analyzing source code and generating a Login Check sequence diagram through the API</em>
 </p>
 
-## Architecture Overview
+### Architecture Overview
 
 <p align="center">
   <img src="images/architecture.svg" alt="Architecture overview: Claude Code communicates with staruml-controller-mcp via MCP protocol, which connects to StarUML's staruml-controller extension via HTTP REST API" width="800">
 </p>
 
-## Supported Versions
+### Supported Versions
 
 - Tested on StarUML v7 (should also work on v6)
 
-## Features
+### Features
 
 - **All diagram types** - UML, BPMN, C4, SysML, Wireframe, MindMap, AWS, Azure, GCP, Flowchart, DFD via generic and dedicated family APIs
 - **Dedicated family APIs** - 23 diagram families with type-specific CRUD endpoints (Class, Use Case, Activity, State Machine, Component, Deployment, Object, Communication, Composite Structure, Information Flow, Profile, Timing, Interaction Overview, Flowchart, DFD, BPMN, C4, SysML, Wireframe, MindMap, AWS, Azure, GCP)
@@ -61,7 +187,7 @@ Designed for integration with AI tools such as Claude Code (via MCP) to programm
 - **Password authentication** - every request must carry the password chosen at server start; a random UUID is proposed automatically, copied to the clipboard, and can be regenerated
 - **No writes to client-given paths** - exported files (images, DDL, documents, fragments) are returned in the response, so a remote client receives them on its own machine
 
-## Installation
+### Installation
 
 Clone or copy this repository into the StarUML extensions folder:
 
@@ -78,9 +204,9 @@ Clone or copy this repository into the StarUML extensions folder:
 
 Restart StarUML to load the extension.
 
-## Usage
+### Usage
 
-### Starting the Server
+#### Starting the Server
 
 1. **Launch StarUML** and open a project (or create a new one)
 
@@ -100,7 +226,7 @@ Restart StarUML to load the extension.
 
 The password is remembered and filled in again at the next start.
 
-### Authentication
+#### Authentication
 
 Every request must send the password:
 
@@ -108,11 +234,11 @@ Every request must send the password:
 Authorization: Bearer <password>
 ```
 
-A request without the correct password is answered with `401` and `{ "success": false, "error": "Unauthorized: ..." }`. The MCP servers take the password from the `STARUML_PASSWORD` environment variable.
+A request without the correct password is answered with `401` and `{ "success": false, "error": "Unauthorized: ..." }`. Set `STARUML_PASSWORD` in the agent's environment to the password chosen at server startup.
 
 To copy the password again or to change it, stop the server and open **Start Server...** again. The dialog shows the saved password; **Copy** copies it, and **Regenerate** fills in a new random UUID. A changed password takes effect when the server starts, so update your clients afterwards.
 
-### Security Notes
+#### Security Notes
 
 - The server listens on all network interfaces, so other machines on the network can reach it. The password is what protects it.
 - The connection is plain HTTP. Anyone who can observe the network traffic can read the password and the data, so use it only on a network you trust.
@@ -121,13 +247,13 @@ To copy the password again or to change it, stop the server and open **Start Ser
 - `POST /api/project/save` and `POST /api/project/open` work with `.mdj` paths on the StarUML machine. All other file outputs are returned in the response and nothing is written to a path given by the client.
 - Several people can control one StarUML at the same time, but they share one project and one undo history. Coordinating is up to the users.
 
-### Stopping the Server
+#### Stopping the Server
 
 Select **Tools > StarUML Controller > Stop Server** from the menu bar.
 
-## API Endpoints
+### API Endpoints
 
-### General
+#### General
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -178,7 +304,7 @@ Select **Tools > StarUML Controller > Stop Server** from the menu bar.
 | `/api/mermaid/import` | POST | Generate diagram from Mermaid syntax |
 | `/api/diagrams/generate` | POST | Auto-generate diagram from model |
 
-### ERD
+#### ERD
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -198,7 +324,7 @@ Select **Tools > StarUML Controller > Stop Server** from the menu bar.
 | `/api/erd/relationships/:id` | GET / PUT / DELETE | Get, update, or delete relationship |
 | `/api/erd/postgresql/ddl` | POST | Generate PostgreSQL DDL; the text is returned in the response |
 
-### Sequence Diagram
+#### Sequence Diagram
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -219,11 +345,11 @@ Select **Tools > StarUML Controller > Stop Server** from the menu bar.
 | `/api/seq/interactions/:id/interaction-uses` | GET / POST | List or create interaction uses |
 | `/api/seq/interaction-uses/:id` | GET / PUT / DELETE | Get, update, or delete interaction use |
 
-### Diagram Family APIs
+#### Diagram Family APIs
 
 Each diagram family below provides dedicated CRUD endpoints with type-specific validation. All families share a common pattern: 5 endpoints for diagrams, 5 per resource, 2 per child, and 5 per relation. See the [API Documentation](https://pontasan.github.io/staruml-controller/api.html) for full details including the common CRUD pattern.
 
-#### Class/Package Diagram (`/api/class/`)
+##### Class/Package Diagram (`/api/class/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -259,7 +385,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/class/template-bindings` | GET / POST | List or create template bindings |
 | `/api/class/template-bindings/:id` | GET / PUT / DELETE | Get, update, or delete template binding |
 
-#### Use Case Diagram (`/api/usecase/`)
+##### Use Case Diagram (`/api/usecase/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -283,7 +409,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/usecase/dependencies` | GET / POST | List or create dependencies |
 | `/api/usecase/dependencies/:id` | GET / PUT / DELETE | Get, update, or delete dependency |
 
-#### Activity Diagram (`/api/activity/`)
+##### Activity Diagram (`/api/activity/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -310,7 +436,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/activity/activity-interrupts` | GET / POST | List or create activity interrupts |
 | `/api/activity/activity-interrupts/:id` | GET / PUT / DELETE | Get, update, or delete activity interrupt |
 
-#### State Machine Diagram (`/api/statemachine/`)
+##### State Machine Diagram (`/api/statemachine/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -326,7 +452,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/statemachine/transitions` | GET / POST | List or create transitions |
 | `/api/statemachine/transitions/:id` | GET / PUT / DELETE | Get, update, or delete transition |
 
-#### Component Diagram (`/api/component/`)
+##### Component Diagram (`/api/component/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -345,7 +471,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/component/interface-realizations` | GET / POST | List or create interface realizations |
 | `/api/component/interface-realizations/:id` | GET / PUT / DELETE | Get, update, or delete interface realization |
 
-#### Deployment Diagram (`/api/deployment/`)
+##### Deployment Diagram (`/api/deployment/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -368,7 +494,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/deployment/dependencies` | GET / POST | List or create dependencies |
 | `/api/deployment/dependencies/:id` | GET / PUT / DELETE | Get, update, or delete dependency |
 
-#### Object Diagram (`/api/object/`)
+##### Object Diagram (`/api/object/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -380,7 +506,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/object/links` | GET / POST | List or create links |
 | `/api/object/links/:id` | GET / PUT / DELETE | Get, update, or delete link |
 
-#### Communication Diagram (`/api/communication/`)
+##### Communication Diagram (`/api/communication/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -391,7 +517,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/communication/connectors` | GET / POST | List or create connectors |
 | `/api/communication/connectors/:id` | GET / PUT / DELETE | Get, update, or delete connector |
 
-#### Composite Structure Diagram (`/api/composite/`)
+##### Composite Structure Diagram (`/api/composite/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -412,7 +538,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/composite/realizations` | GET / POST | List or create realizations |
 | `/api/composite/realizations/:id` | GET / PUT / DELETE | Get, update, or delete realization |
 
-#### Information Flow Diagram (`/api/infoflow/`)
+##### Information Flow Diagram (`/api/infoflow/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -423,7 +549,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/infoflow/information-flows` | GET / POST | List or create information flows |
 | `/api/infoflow/information-flows/:id` | GET / PUT / DELETE | Get, update, or delete information flow |
 
-#### Profile Diagram (`/api/profile/`)
+##### Profile Diagram (`/api/profile/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -440,7 +566,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/profile/extensions` | GET / POST | List or create extensions |
 | `/api/profile/extensions/:id` | GET / PUT / DELETE | Get, update, or delete extension |
 
-#### Timing Diagram (`/api/timing/`)
+##### Timing Diagram (`/api/timing/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -453,7 +579,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/timing/time-segments` | GET / POST | List or create time segments |
 | `/api/timing/time-segments/:id` | GET / PUT / DELETE | Get, update, or delete time segment |
 
-#### Interaction Overview Diagram (`/api/overview/`)
+##### Interaction Overview Diagram (`/api/overview/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -468,7 +594,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/overview/control-flows` | GET / POST | List or create control flows |
 | `/api/overview/control-flows/:id` | GET / PUT / DELETE | Get, update, or delete control flow |
 
-#### Flowchart Diagram (`/api/flowchart/`)
+##### Flowchart Diagram (`/api/flowchart/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -479,7 +605,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/flowchart/flows` | GET / POST | List or create flows |
 | `/api/flowchart/flows/:id` | GET / PUT / DELETE | Get, update, or delete flow |
 
-#### DFD Diagram (`/api/dfd/`)
+##### DFD Diagram (`/api/dfd/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -494,7 +620,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/dfd/data-flows` | GET / POST | List or create data flows |
 | `/api/dfd/data-flows/:id` | GET / PUT / DELETE | Get, update, or delete data flow |
 
-#### BPMN Diagram (`/api/bpmn/`)
+##### BPMN Diagram (`/api/bpmn/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -533,7 +659,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/bpmn/conversation-links` | GET / POST | List or create conversation links |
 | `/api/bpmn/conversation-links/:id` | GET / PUT / DELETE | Get, update, or delete conversation link |
 
-#### C4 Diagram (`/api/c4/`)
+##### C4 Diagram (`/api/c4/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -544,7 +670,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/c4/relationships` | GET / POST | List or create relationships |
 | `/api/c4/relationships/:id` | GET / PUT / DELETE | Get, update, or delete relationship |
 
-#### SysML Diagram (`/api/sysml/`)
+##### SysML Diagram (`/api/sysml/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -582,7 +708,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/sysml/connectors` | GET / POST | List or create connectors |
 | `/api/sysml/connectors/:id` | GET / PUT / DELETE | Get, update, or delete connector |
 
-#### Wireframe Diagram (`/api/wireframe/`)
+##### Wireframe Diagram (`/api/wireframe/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -593,7 +719,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/wireframe/widgets` | GET / POST | List or create widgets |
 | `/api/wireframe/widgets/:id` | GET / PUT / DELETE | Get, update, or delete widget |
 
-#### MindMap Diagram (`/api/mindmap/`)
+##### MindMap Diagram (`/api/mindmap/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -604,7 +730,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/mindmap/edges` | GET / POST | List or create edges |
 | `/api/mindmap/edges/:id` | GET / PUT / DELETE | Get, update, or delete edge |
 
-#### AWS Diagram (`/api/aws/`)
+##### AWS Diagram (`/api/aws/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -615,7 +741,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/aws/arrows` | GET / POST | List or create arrows |
 | `/api/aws/arrows/:id` | GET / PUT / DELETE | Get, update, or delete arrow |
 
-#### Azure Diagram (`/api/azure/`)
+##### Azure Diagram (`/api/azure/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -626,7 +752,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 | `/api/azure/connectors` | GET / POST | List or create connectors |
 | `/api/azure/connectors/:id` | GET / PUT / DELETE | Get, update, or delete connector |
 
-#### GCP Diagram (`/api/gcp/`)
+##### GCP Diagram (`/api/gcp/`)
 
 | Endpoint | Method | Description |
 |---|---|---|
@@ -639,7 +765,7 @@ Each diagram family below provides dedicated CRUD endpoints with type-specific v
 
 For full API specifications including request/response formats, validation rules, error codes, and the 23 diagram family APIs, see the [API Documentation](https://pontasan.github.io/staruml-controller/api.html).
 
-## Examples
+### Examples
 
 Files are exchanged as file entries: `{ "path": "<file name>", "encoding": "utf8" | "base64", "content": "<text or base64>" }`. Text files (`.sql`, `.svg`, `.html`, `.mfj`, ...) use `utf8`, binary files (`.png`, `.jpeg`, `.pdf`, ...) use `base64`.
 
@@ -768,7 +894,7 @@ curl -H "$AUTH" -X POST http://localhost:12345/api/seq/combined-fragments/FRAGME
   -d '{"guard": "[success]"}'
 ```
 
-## File Structure
+### File Structure
 
 ```
 staruml-controller/

@@ -631,20 +631,9 @@ function makeCreateResource(config, res) {
         const alias = TOOLBOX_TYPE_ALIASES[elemType]
         const factoryId = alias ? alias.id : elemType
 
-        // Validate that the resolved factory type has a registered view type
-        if (app.metamodel) {
-            const viewTypeName = app.metamodel.getViewTypeOf(factoryId)
-            if (!viewTypeName || !type[viewTypeName]) {
-                return h.validationError(
-                    'Type "' + elemType + '" cannot be created on a diagram (no view type registered). ' +
-                    'Allowed: ' + res.types.filter(function (t) {
-                        const resolvedType = TOOLBOX_TYPE_ALIASES[t] ? TOOLBOX_TYPE_ALIASES[t].id : t
-                        const vt = app.metamodel.getViewTypeOf(resolvedType)
-                        return vt && type[vt]
-                    }).join(', '),
-                    reqInfo, body
-                )
-            }
+        const available = app.factory.getModelAndViewIds()
+        if (!available.includes(factoryId)) {
+            return h.validationError('Type "' + elemType + '" cannot be created on this StarUML version', reqInfo, body)
         }
 
         const x1 = body.x1 !== undefined ? body.x1 : 100

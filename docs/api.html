@@ -479,7 +479,7 @@ strong {
       <li class="nav-h3 has-children">
         <div class="nav-item"><span class="toggle">&#9654;</span><a href="#project-1">Project</a></div>
         <ul class="sub-items">
-          <li class="nav-h4"><a href="#post-api-project-save"><span class="nav-action">Save the project to the specified absolute path on the machine running StarUML. No dialog is displayed.</span><span class="nav-endpoint"><span class="method method-post">POST</span> <span class="path">/api/project/save</span></span></a></li>
+          <li class="nav-h4"><a href="#post-api-project-save"><span class="nav-action">Save an MDJ snapshot on the bridge host. This does not change the active filename or the modified flag in StarUML.</span><span class="nav-endpoint"><span class="method method-post">POST</span> <span class="path">/api/project/save</span></span></a></li>
           <li class="nav-h4"><a href="#post-api-project-open"><span class="nav-action">Open an existing `.mdj` file from the specified absolute path on the machine running StarUML. No dialog is displayed.</span><span class="nav-endpoint"><span class="method method-post">POST</span> <span class="path">/api/project/open</span></span></a></li>
         </ul>
       </li>
@@ -2258,11 +2258,11 @@ strong {
 <h2 id="overview">Overview</h2>
 <ul>
 <li>Protocol: HTTP</li>
-<li>Default port: 12345 (configurable from 1 to 65535 via dialog)</li>
+<li>Default port: 12345 (configurable from 1 to 65535 via STARUML_PORT)</li>
 <li>Request/Response format: JSON (<code>Content-Type: application/json; charset=utf-8</code>)</li>
 <li>Authentication: every request must send <code>Authorization: Bearer &lt;password&gt;</code> (see Authentication)</li>
 <li>CORS: no CORS headers are sent, so web pages in a browser cannot call the API</li>
-<li>Network: the server listens on all network interfaces. The connection is plain HTTP, so use it only on a trusted network</li>
+<li>Network: the server listens on 127.0.0.1</li>
 </ul>
 <h3 id="general">General</h3>
 <h4 id="id-format-and-url-encoding">ID Format and URL Encoding</h4>
@@ -2270,7 +2270,7 @@ strong {
 When specifying an ID in a URL path parameter, the client must URL-encode it (e.g., <code>/</code> → <code>%2F</code>, <code>+</code> → <code>%2B</code>, <code>=</code> → <code>%3D</code>).
 The server automatically URL-decodes path parameters.</p>
 <h4 id="authentication">Authentication</h4>
-<p>The port and the password are entered in one dialog when the server is started (<strong>Tools &gt; StarUML Controller &gt; Start Server...</strong>). A random UUID is filled in as the password automatically; it can be kept, regenerated with the <strong>Regenerate</strong> button, or replaced, but it must not be empty. The password is saved in the StarUML preferences and filled in again at the next start. It is copied to the clipboard when the server starts, and the <strong>Copy</strong> button in the dialog copies it at any time.</p>
+<p>Use StarUML 8.1+ with API Server enabled and Node.js 20+. Run <code>npm start</code> from the controller directory and allow API access in StarUML. Set <code>STARUML_PASSWORD</code> before starting the bridge or use the random password printed in the terminal.</p>
 <p>Every request, including <code>GET /api/status</code> and <code>OPTIONS</code>, must carry it:</p>
 <pre><code>Authorization: Bearer &lt;password&gt;
 </code></pre>
@@ -2283,9 +2283,9 @@ WWW-Authenticate: Bearer
   &quot;error&quot;: &quot;Unauthorized: send the server password as \&quot;Authorization: Bearer &lt;password&gt;\&quot;&quot;
 }
 </code></pre>
-<p>To change the password, stop the server and start it again with a new password (the <strong>Regenerate</strong> button fills in a new random UUID). The server accepts only the password it was started with.</p>
+<p>To change the password, restart the bridge and update the password in your REST client.</p>
 <h4 id="file-entries">File Entries</h4>
-<p>The server never writes to a path given by the client. Endpoints that produce files return them in the response, and <code>POST /api/project/import</code> receives the file in the request. A file is represented as a file entry:</p>
+<p>Only project save and open use absolute paths on the bridge host. Endpoints that produce files return them in the response, and <code>POST /api/project/import</code> receives the file in the request. A file is represented as a file entry:</p>
 <table>
 <thead>
 <tr>
@@ -2333,8 +2333,8 @@ WWW-Authenticate: Bearer
 </tr>
 <tr>
 <td>POST /api/project/export-doc</td>
-<td><code>format</code> (required: <code>html</code> or <code>markdown</code>)</td>
-<td><code>format</code>, <code>count</code>, <code>files</code>. Fails when the StarUML installation has no exporter for the format (StarUML 7.0 provides <code>html</code> only) or when the export produces no file</td>
+<td><code>format</code> (required, <code>html</code>)</td>
+<td><code>format</code>, <code>count</code>, <code>files</code></td>
 </tr>
 <tr>
 <td>POST /api/project/export</td>
@@ -2353,7 +2353,7 @@ WWW-Authenticate: Bearer
 </tr>
 </tbody>
 </table>
-<p><code>POST /api/project/save</code> and <code>POST /api/project/open</code> are different: they take a <code>.mdj</code> <code>path</code> on the machine running StarUML.</p>
+<p>The Node.js bridge reads and writes regular <code>.mdj</code> files for project open and save. JPEG, SVG, PDF and HTML exports require the StarUML 8 CLI. Set STARUML_CLI to override its location.</p>
 <p>Export example:</p>
 <pre><code class="language-json">{
   &quot;success&quot;: true,
@@ -2759,14 +2759,14 @@ WWW-Authenticate: Bearer
 <td>Export a model fragment; returned in the response (see File Entries)</td>
 </tr>
 <tr>
+<td>/api/project/export-doc</td>
+<td>POST</td>
+<td>Export project documentation as HTML</td>
+</tr>
+<tr>
 <td>/api/project/export-all</td>
 <td>POST</td>
 <td>Export all diagrams as images (PNG/SVG/JPEG/PDF); returned in the response (see File Entries)</td>
-</tr>
-<tr>
-<td>/api/project/export-doc</td>
-<td>POST</td>
-<td>Export project documentation (HTML/Markdown); returned in the response (see File Entries)</td>
 </tr>
 </tbody>
 </table>
@@ -7418,7 +7418,7 @@ WWW-Authenticate: Bearer
   &quot;request&quot;: { &quot;method&quot;: &quot;GET&quot;, &quot;path&quot;: &quot;/api/status&quot; },
   &quot;data&quot;: {
     &quot;status&quot;: &quot;running&quot;,
-    &quot;version&quot;: &quot;1.0.0&quot;,
+    &quot;version&quot;: &quot;3.0.0&quot;,
     &quot;allowedColumnTypes&quot;: [&quot;CHAR&quot;, &quot;VARCHAR&quot;, &quot;TEXT&quot;, &quot;...&quot;],
     &quot;allowedTagKinds&quot;: { &quot;0&quot;: &quot;string&quot;, &quot;1&quot;: &quot;boolean&quot;, &quot;2&quot;: &quot;number&quot;, &quot;3&quot;: &quot;reference&quot;, &quot;4&quot;: &quot;hidden&quot; },
     &quot;endpoints&quot;: [
@@ -7752,7 +7752,7 @@ WWW-Authenticate: Bearer
 <hr />
 <h3 id="project-1">Project</h3>
 <h4 id="post-api-project-save">POST /api/project/save</h4>
-<div class="endpoint-action">Save the project to the specified absolute path on the machine running StarUML. No dialog is displayed.</div>
+<div class="endpoint-action">Save an MDJ snapshot on the bridge host. This does not change the active filename or the modified flag in StarUML.</div>
 <p><strong>Request body</strong>:</p>
 <table>
 <thead>
@@ -7793,7 +7793,7 @@ WWW-Authenticate: Bearer
 - 400: Save operation failed (filesystem error, etc.)</p>
 <hr />
 <h4 id="post-api-project-open">POST /api/project/open</h4>
-<div class="endpoint-action">Open an existing <code>.mdj</code> file from the specified absolute path on the machine running StarUML. No dialog is displayed.</div>
+<div class="endpoint-action">Load the MDJ file by absolute path from the bridge host. This replaces the active model without prompting to save. Use Save As to associate it with a file in StarUML.</div>
 <p><strong>Request body</strong>:</p>
 <table>
 <thead>

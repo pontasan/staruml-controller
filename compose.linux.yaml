@@ -1,0 +1,17 @@
+# Native Linux Docker Engine shares loopback with StarUML via host networking.
+services:
+  controller:
+    build: .
+    init: true
+    network_mode: host
+    environment:
+      - STARUML_PORT
+      - STARUML_API_PORT
+      - STARUML_PASSWORD
+    volumes:
+      - "${STARUML_PROJECTS:-./projects}:/projects"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
